@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+import os, sys, subprocess as sp, shutil, json, time, re, tempfile, pathlib, signal
+P=pathlib.Path; HOME=P.home(); tty=sys.stdout.isatty(); color=tty and 'NO_COLOR' not in os.environ
+
+def c(s,n=36): return f'\033[{n}m{s}\033[0m' if color else str(s)
+def say(s,n=36): print(c(s,n),flush=True)
+def project():
+    if not P('pubspec.yaml').is_file(): raise RuntimeError('Run inside a Flutter project (pubspec.yaml missing).')
+    if not shutil.which('flutter'): raise RuntimeError('Flutter not found in PATH.')
+def capture(args): return sp.check_output(args,text=True,stderr=sp.PIPE)
+def adb_path():
+    for x in [shutil.which('adb'), str(P(os.environ.get('ANDROID_HOME',os.environ.get('ANDROID_SDK_ROOT',str(HOME/'Library/Android/sdk'))))/'platform-tools/adb')]:
+        if x and os.access(x,os.X_OK): return x
+    return None
+
+def devices():
+    project(); raw=capture(['flutter','devices','--machine']); start=raw.find('['); end=raw.rfind(']'); ds=json.loads(raw[start:end+1]); return [d for d in ds if d.get('isSupported',True) and str(d.get('targetPlatform','')).startswith(('android','ios'))]
+def choose():
+    say('  ◈  Discovering USB & Wi-Fi devices…'); ds=devices()
+    if not ds: raise RuntimeError('No mobile devices found. Connect USB or pair Wi-Fi, then retry.')
+    for i,d in enumerate(ds,1):
+        conn=d.get('connectionInterface'); label='Wi-Fi' if conn=='wireless' else 'USB' if conn in ('attached','usb') and not d.get('emulator') else 'Emulator' if d.get('emulator') else conn or 'Unknown transport'
+        print(f'  {c(f"[{i:02}]",36)} {d.get("name")}  {c(label,33)}  {d.get("targetPlatform")}  {d.get("id")}')
+    ans=input(c('  Device number (0 to cancel): ',36));
+    if ans=='0': return None
+    if not ans.isdigit() or not 1<=int(ans)<=len(ds): raise RuntimeError('Invalid device number.')
+    return ds[int(ans)-1]
+
+def quiet(args,label):
+    start=time.monotonic(); stage=label; frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; lines=[]; matched=[]; proc=None
+    # Disk-backed temporary log is removed automatically; no persistent build log.
+    with tempfile.TemporaryFile(mode='w+b') as log:
+        proc=sp.Popen(args,stdout=log,stderr=sp.STDOUT,start_new_session=True)
+        pos=0; pending=''; tick=0
+        try:
+            while True:
+                # pread does not change the child's shared file offset
+                data=os.pread(log.fileno(),65536,pos); pos+=len(data); pending+=data.decode('utf-8','replace'); chunks=re.split(r'[\r\n]',pending); pending=chunks.pop()
+                for line in chunks:
+                    if 'Running Gradle task' in line: stage='Gradle · compiling / packaging'
+                    elif 'Running Xcode build' in line: stage='Xcode · compiling / signing'
+                    elif 'Resolving dependencies' in line: stage='Resolving dependencies'
+                    elif 'Installing' in line: stage='Installing on device'
+                    elif 'Archiving' in line: stage='Archiving iOS'
+                    elif 'Built ' in line: stage='Build artifact ready'
+                    if re.search(r'error[: ]|exception|failure:|what went wrong|failed|^\s*\* |^e:|^fatal:',line,re.I): matched.append(line)
+                    lines.append(line); lines=lines[-100:]; matched=matched[-100:]
+                elapsed=int(time.monotonic()-start); msg=f'{frames[tick%len(frames)]} {stage}  |  {elapsed//60:02}:{elapsed%60:02}'
+                if tty: print('\r\033[2K'+c(msg,36),end='',flush=True)
+                elif tick%60==0: print(msg,flush=True)
+                tick+=1
+                if proc.poll() is not None and not data: break
+                time.sleep(.12)
+        except KeyboardInterrupt:
+            os.killpg(proc.pid,signal.SIGINT)
+            try: proc.wait(timeout=5)
+            except sp.TimeoutExpired: os.killpg(proc.pid,signal.SIGKILL); proc.wait()
+            raise
+        finally:
+            if tty: print('\r\033[2K',end='',flush=True)
+        if pending: lines.append(pending)
+        if proc.returncode:
+            say(f'  ✗ {label} failed ({proc.returncode}) · {elapsed}s',31)
+            # Print failure context only, including multiline compiler diagnostics.
+            for line in lines[-70:]:
+                if line.strip(): print(line,file=sys.stderr)
+            for line in matched:
+                if line not in lines[-70:]: print(line,file=sys.stderr)
+            return proc.returncode if proc.returncode>0 else 1
+        say(f'  ✓ {label} completed · {elapsed//60}m {elapsed%60}s',32)
+        return 0
+
+def run_build(kind,flags):
+    project(); args={'apk':['apk','--release','--target-platform','android-arm64'],'aab':['appbundle','--release'],'ipa':['ipa','--release']}[kind]; rc=quiet(['flutter','build']+args+flags,f'Building {kind.upper()}')
+    if not rc:
+        for root,pattern in {'apk':[('build/app/outputs/flutter-apk','*.apk')],'aab':[('build/app/outputs/bundle','*.aab')],'ipa':[('build/ios/ipa','*.ipa')]}[kind]:
+            for p in P(root).rglob(pattern): print(c(f'  ↳ {p}  ({p.stat().st_size/1048576:.1f} MB)',32))
+    return rc
+
+def install(flags):
+    d=choose()
+    if not d: return 0
+    platform=d['targetPlatform']; mode='--debug' if d.get('emulator') else '--release'
+    if platform.startswith('android'):
+        # Let Flutter select ABI for the chosen device, including x86 emulators.
+        rc=quiet(['flutter','build','apk',mode]+flags,'Building Android APK')
+        if rc: return rc
+        return quiet(['flutter','install','-d',d['id'],mode],'Installing APK')
+    rc=quiet(['flutter','build','ios',mode]+(['--simulator'] if d.get('emulator') else [])+flags,'Building iOS app')
+    if rc: return rc
+    return quiet(['flutter','install','-d',d['id'],mode],'Installing iOS app')
+
+def wifi():
+    adb=adb_path()
+    if not adb: raise RuntimeError('ADB not found. Install Android SDK platform-tools.')
+    say('Android 11+: enable Wireless debugging → Pair device with pairing code.',33)
+    endpoint=input('Pairing IP:port (Enter to skip pairing): ').strip()
+    if endpoint:
+        if sp.call([adb,'pair',endpoint]): return 1
+    endpoint=input('Connection IP:port (main Wireless debugging screen): ').strip()
+    if not endpoint: return 0
+    return sp.call([adb,'connect',endpoint])
+
+def optimize():
+    f=HOME/'.gradle/gradle.properties'; f.parent.mkdir(parents=True,exist_ok=True); f.touch(exist_ok=True); backup=f.with_name(f.name+'.turbo-backup.'+time.strftime('%Y%m%d-%H%M%S')); shutil.copy2(f,backup); old=f.read_text()
+    with f.open('a') as out:
+        for k,v in {'org.gradle.daemon':'true','org.gradle.parallel':'true','org.gradle.caching':'true','kotlin.incremental':'true'}.items():
+            if re.search(r'^\s*'+re.escape(k)+r'\s*[:=]',old,re.M): say('  • Preserved '+k,33)
+            else: out.write(f'\n{k}={v}\n'); say('  ✓ '+k,32)
+    print('Backup:',backup)
+def size():
+    for p in [HOME/'.gradle',HOME/'.pub-cache',HOME/'Library/Developer/Xcode/DerivedData',HOME/'Library/Android/sdk',P('.dart_tool'),P('build')]:
+        if p.exists(): sp.call(['du','-sh',str(p)])
+def cleanup():
+    project(); files=[p for p in P('build/app/outputs').rglob('*') if p.is_file() and p.suffix in ('.apk','.aab')]; print('\n'.join(map(str,files)) or 'No APK/AAB outputs.')
+    if files and input('Delete these outputs only? [y/N] ').lower()=='y':
+        for p in files: p.unlink()
+
+def main():
+    options=[('apk','Build Android ARM64 APK'),('aab','Build Google Play AAB'),('ipa','Build Apple IPA'),('install','Build & install on device'),('devices','List USB / Wi-Fi devices'),('wifi','Pair Android via Wi-Fi'),('dev','Flutter run / Hot Reload'),('size','Storage analysis'),('optimize','Optimize global Gradle'),('cleanup','Clean APK / AAB outputs')]
+    args=sys.argv[1:]; interactive=not args
+    if interactive:
+        while True:
+            print(c('\n╭────────────────────────────────────────────╮',36)); say('│   ⚡ FLUTTER TURBO  /  BUILD ENGINE v2.0   │',96); print(c('╰────────────────────────────────────────────╯',36)); print(c('  PROJECT  ',90)+P.cwd().name)
+            for i,(_,label) in enumerate(options,1): print(f'  {c(f"[{i:02}]",36)}  {label}')
+            print(c('  [00]  Exit',90)); ans=input(c('\n  ❯ Select: ',36)).strip()
+            if ans in ('0','00'): return 0
+            if not ans.isdigit() or not 1<=int(ans)<=len(options): say('Invalid selection',31); continue
+            try: dispatch(options[int(ans)-1][0],[])
+            except (RuntimeError,sp.CalledProcessError,ValueError,OSError) as e: say(str(e),31)
+            input('\n  Press Enter to return…')
+    return dispatch(args[0],args[1:])
+def dispatch(cmd,flags):
+    if cmd in ('apk','aab','ipa'): return run_build(cmd,flags)
+    if cmd=='install': return install(flags)
+    if cmd=='devices':
+        for d in devices(): print(c(d['name'],36),d['id'],d.get('connectionInterface','Unknown'),d['targetPlatform'])
+    elif cmd=='wifi': return wifi()
+    elif cmd=='dev':
+        d=choose(); return sp.call(['flutter','run','-d',d['id']]+flags) if d else 0
+    elif cmd=='size': size()
+    elif cmd=='optimize': optimize()
+    elif cmd=='cleanup': cleanup()
+    elif cmd in ('help','--help','-h'): print('flutter-turbo [apk|aab|ipa|install|devices|wifi|dev|size|optimize|cleanup] [Flutter flags]')
+    else: raise RuntimeError('Unknown command. Use flutter-turbo help.')
+    return 0
+if __name__=='__main__':
+    try: sys.exit(main())
+    except KeyboardInterrupt: print('\nCancelled.'); sys.exit(130)
+    except (RuntimeError,sp.CalledProcessError,ValueError,OSError) as e: say(str(e),31); sys.exit(1)
