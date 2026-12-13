@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, sys, subprocess as sp, shutil, json, time, re, tempfile, pathlib, signal
+import sqlite3, datetime, platform as host, os, sys, subprocess as sp, shutil, json, time, re, tempfile, pathlib, signal
 P=pathlib.Path; HOME=P.home(); tty=sys.stdout.isatty(); color=tty and 'NO_COLOR' not in os.environ
 
 def c(s,n=36): return f'\033[{n}m{s}\033[0m' if color else str(s)
@@ -41,6 +41,7 @@ def quiet(args,label):
                     elif 'Running Xcode build' in line: stage='Xcode · compiling / signing'
                     elif 'Resolving dependencies' in line: stage='Resolving dependencies'
                     elif 'Installing' in line: stage='Installing on device'
+                    elif 'Compiling' in line and 'web' in line.lower(): stage='Web · compiling / optimizing'
                     elif 'Archiving' in line: stage='Archiving iOS'
                     elif 'Built ' in line: stage='Build artifact ready'
                     if re.search(r'error[: ]|exception|failure:|what went wrong|failed|^\s*\* |^e:|^fatal:',line,re.I): matched.append(line)
@@ -70,8 +71,14 @@ def quiet(args,label):
         say(f'  ✓ {label} completed · {elapsed//60}m {elapsed%60}s',32)
         return 0
 
-def run_build(kind,flags):
-    project(); args={'apk':['apk','--release','--target-platform','android-arm64'],'aab':['appbundle','--release'],'ipa':['ipa','--release']}[kind]; rc=quiet(['flutter','build']+args+flags,f'Building {kind.upper()}')
+def run_build_original(kind,flags):
+    project(); args={'apk':['apk','--release','--target-platform','android-arm64'],'aab':['appbundle','--release'],'ipa':['ipa','--release'],'web':['web','--release']}[kind]; rc=quiet(['flutter','build']+args+flags,f'Building {kind.upper()}')
+    if not rc and kind=='web':
+        root=P('build/web')
+        if root.is_dir():
+            total=sum(p.stat().st_size for p in root.rglob('*') if p.is_file())
+            print(c(f'  ↳ {root}/  ({total/1048576:.1f} MB)',32))
+        return rc
     if not rc:
         for root,pattern in {'apk':[('build/app/outputs/flutter-apk','*.apk')],'aab':[('build/app/outputs/bundle','*.aab')],'ipa':[('build/ios/ipa','*.ipa')]}[kind]:
             for p in P(root).rglob(pattern): print(c(f'  ↳ {p}  ({p.stat().st_size/1048576:.1f} MB)',32))
@@ -117,11 +124,11 @@ def cleanup():
         for p in files: p.unlink()
 
 def main():
-    options=[('apk','Build Android ARM64 APK'),('aab','Build Google Play AAB'),('ipa','Build Apple IPA'),('install','Build & install on device'),('devices','List USB / Wi-Fi devices'),('wifi','Pair Android via Wi-Fi'),('dev','Flutter run / Hot Reload'),('size','Storage analysis'),('optimize','Optimize global Gradle'),('cleanup','Clean APK / AAB outputs')]
+    options=[('apk','Build Android ARM64 APK'),('aab','Build Google Play AAB'),('ipa','Build Apple IPA'),('install','Build & install on device'),('devices','List USB / Wi-Fi devices'),('wifi','Pair Android via Wi-Fi'),('dev','Flutter run / Hot Reload'),('size','Storage analysis'),('optimize','Optimize global Gradle'),('cleanup','Clean APK / AAB outputs'),('web','Build Web Release'),('web-dev','Run Web / Chrome'),('clean','Full project clean (Flutter)'),('all','Build all available platforms'),('history','Build history & benchmark'),('doctor','Environment diagnostics'),('smart-clean','Selective storage cleanup'),('projects','Project workspace'),('release','Version & release builds'),('test','Run Flutter tests'),('analyze','Analyze Dart code')]
     args=sys.argv[1:]; interactive=not args
     if interactive:
         while True:
-            print(c('\n╭────────────────────────────────────────────╮',36)); say('│   ⚡ FLUTTER TURBO  /  BUILD ENGINE v2.0   │',96); print(c('╰────────────────────────────────────────────╯',36)); print(c('  PROJECT  ',90)+P.cwd().name)
+            print(c('\n╭────────────────────────────────────────────╮',36)); say('│   ⚡ FLUTTER TURBO  /  BUILD ENGINE v3.0   │',96); print(c('╰────────────────────────────────────────────╯',36)); print(c('  PROJECT  ',90)+P.cwd().name)
             for i,(_,label) in enumerate(options,1): print(f'  {c(f"[{i:02}]",36)}  {label}')
             print(c('  [00]  Exit',90)); ans=input(c('\n  ❯ Select: ',36)).strip()
             if ans in ('0','00'): return 0
@@ -131,7 +138,11 @@ def main():
             input('\n  Press Enter to return…')
     return dispatch(args[0],args[1:])
 def dispatch(cmd,flags):
-    if cmd in ('apk','aab','ipa'): return run_build(cmd,flags)
+    if cmd in ('all','history','doctor','smart-clean','projects','release','test','analyze','version'): return extra(cmd,flags)
+    if cmd=='--version': return extra('version',flags)
+    if cmd in ('apk','aab','ipa','web'): return run_build(cmd,flags)
+    if cmd=='web-dev':
+        project(); return sp.call(['flutter','run','-d','chrome']+flags)
     if cmd=='install': return install(flags)
     if cmd=='devices':
         for d in devices(): print(c(d['name'],36),d['id'],d.get('connectionInterface','Unknown'),d['targetPlatform'])
@@ -141,10 +152,244 @@ def dispatch(cmd,flags):
     elif cmd=='size': size()
     elif cmd=='optimize': optimize()
     elif cmd=='cleanup': cleanup()
-    elif cmd in ('help','--help','-h'): print('flutter-turbo [apk|aab|ipa|install|devices|wifi|dev|size|optimize|cleanup] [Flutter flags]')
+    elif cmd=='clean':
+        project(); return quiet(['flutter','clean']+flags,'Cleaning Flutter project')
+    elif cmd in ('help','--help','-h'): print('flutter-turbo [apk|aab|ipa|web|web-dev|install|devices|wifi|dev|size|optimize|cleanup|clean|all|history|doctor|smart-clean|projects|release|test|analyze|version] [Flutter flags]')
     else: raise RuntimeError('Unknown command. Use flutter-turbo help.')
     return 0
+# Local history only. No telemetry, no external dependencies.
+STATE=P(os.environ.get('FLUTTER_TURBO_HOME',str(HOME/'.local/share/flutter-turbo')))
+def db():
+    STATE.mkdir(parents=True,exist_ok=True)
+    conn=sqlite3.connect(STATE/'turbo.sqlite3')
+    conn.execute('CREATE TABLE IF NOT EXISTS builds (project TEXT, target TEXT, seconds REAL, status INTEGER, created TEXT)')
+    conn.execute('CREATE TABLE IF NOT EXISTS projects (path TEXT PRIMARY KEY)')
+    return conn
+
+def record(kind,seconds,rc):
+    try:
+        with db() as conn: conn.execute('INSERT INTO builds VALUES (?,?,?,?,?)',(str(P.cwd()),kind,seconds,rc,datetime.datetime.now().isoformat(timespec='seconds')))
+    except (OSError,sqlite3.Error) as e: say('History unavailable: '+str(e),33)
+
+def run_build(kind,flags):
+    project(); start=time.monotonic(); rc=1
+    try:
+        with db() as conn:
+            previous=conn.execute('SELECT seconds FROM builds WHERE project=? AND target=? AND status=0 ORDER BY rowid DESC LIMIT 1',(str(P.cwd()),kind)).fetchone()
+    except (OSError,sqlite3.Error): previous=None
+    if previous: say(f'  Previous successful {kind}: {previous[0]:.1f}s',90)
+    try:
+        rc=run_build_original(kind,flags)
+        return rc
+    finally:
+        elapsed=time.monotonic()-start; record(kind,elapsed,rc)
+        if rc==0 and previous and previous[0]>0: say(f'  Δ duration vs previous {kind}: {(elapsed/previous[0]-1)*100:+.1f}% (flags/cache may differ)',90)
+        if sys.platform=='darwin' and os.environ.get('TURBO_NOTIFY')=='1':
+            sp.run(['osascript','-e','display notification "'+('Build finished' if rc==0 else 'Build failed')+'" with title "Flutter Turbo"'],stdout=sp.DEVNULL,stderr=sp.DEVNULL)
+
+def all_build(flags):
+    project(); targets=[kind for kind,folder in [('apk','android'),('aab','android'),('ipa','ios'),('web','web')] if P(folder).is_dir() and (kind!='ipa' or sys.platform=='darwin')]
+    if not targets: raise RuntimeError('No supported platform directories found.')
+    say('  Sequential targets: '+', '.join(targets)); results=[]
+    for kind in targets:
+        rc=run_build(kind,flags); results.append((kind,rc))
+    for kind,rc in results: say(f'  {kind.upper():5} '+('PASS' if rc==0 else 'FAIL'),32 if rc==0 else 31)
+    return int(any(rc for _,rc in results))
+
+def history():
+    with db() as conn: rows=conn.execute('SELECT created,project,target,seconds,status FROM builds ORDER BY rowid DESC LIMIT 30').fetchall()
+    say('  BUILD HISTORY · last 30 runs')
+    for date,path,target,sec,rc in rows: print(f'  {date}  {P(path).name:20.20} {target:6} {sec:8.1f}s  '+c('FAIL' if rc else 'PASS',31 if rc else 32))
+    if not rows: print('  No builds recorded yet.')
+    return 0
+
+def doctor():
+    say('  TURBO DOCTOR · '+host.system()+' '+host.machine())
+    for name in ['flutter','dart','java','git','pod','xcodebuild']:
+        path=shutil.which(name); say(f'  {name:12} '+(path or 'not on PATH'),32 if path else 33)
+    say('  adb          '+str(adb_path() or 'not found'),32 if adb_path() else 33)
+    if not shutil.which('flutter'): return 1
+    return sp.call(['flutter','doctor','-v'])
+
+def smart_clean():
+    project(); root=P.cwd().resolve(); candidates=[]
+    for rel in ['build/web','build/ios/ipa','build/app/outputs/flutter-apk','build/app/outputs/bundle']:
+        p=root/rel
+        if p.is_dir() and not p.is_symlink() and p.resolve().is_relative_to(root): candidates.append(p)
+    if not candidates: say('  No eligible build output directories.',33); return 0
+    for i,p in enumerate(candidates,1):
+        size=sum(f.stat().st_size for f in p.rglob('*') if f.is_file() and not f.is_symlink()); print(f'  [{i}] {p.relative_to(root)}  {size/1048576:.1f} MiB')
+    ans=input('  Select output directory (0 cancel): ').strip()
+    if ans=='0' or not ans: return 0
+    if not ans.isdigit() or not 1<=int(ans)<=len(candidates): raise RuntimeError('Invalid selection')
+    p=candidates[int(ans)-1]
+    if input(f'  Delete {p.relative_to(root)}? [y/N] ').lower()=='y': shutil.rmtree(p); say('  ✓ Output removed',32)
+    return 0
+
+def projects(flags):
+    with db() as conn:
+        if flags and flags[0]=='add':
+            path=P(flags[1] if len(flags)>1 else '.').expanduser().resolve()
+            if not (path/'pubspec.yaml').is_file(): raise RuntimeError('Missing pubspec.yaml')
+            conn.execute('INSERT OR IGNORE INTO projects VALUES (?)',(str(path),)); say('  ✓ Registered '+str(path),32); return 0
+        rows=conn.execute('SELECT path FROM projects ORDER BY path').fetchall()
+    for i,(path,) in enumerate(rows,1): print(f'  [{i}] {path}')
+    if not rows: print('  Register using: flutter-turbo projects add /path/to/project'); return 0
+    ans=input('  Open project in this CLI (0 cancel): ').strip()
+    if ans in ('','0'): return 0
+    if not ans.isdigit() or not 1<=int(ans)<=len(rows): raise RuntimeError('Invalid selection')
+    os.chdir(rows[int(ans)-1][0]); say('  ✓ Active project: '+str(P.cwd()),32)
+    if len(sys.argv)>1: sys.argv=[sys.argv[0]]; return main()
+    return 0
+
+def release(flags):
+    project(); data=P('pubspec.yaml').read_text(); m=re.search(r'^version:\s*(\d+)\.(\d+)\.(\d+)\+(\d+)\s*(?:#.*)?$',data,re.M)
+    if not m: raise RuntimeError('Expected a top-level version such as 1.2.3+4 in pubspec.yaml')
+    a,b,cnum,n=map(int,m.groups()); options=[f'{a}.{b}.{cnum+1}+{n+1}',f'{a}.{b+1}.0+{n+1}',f'{a+1}.0.0+{n+1}']
+    for i,v in enumerate(options,1): print(f'  [{i}] {v}')
+    ans=input('  Choose version (0 cancel): ').strip()
+    if ans in ('','0'): return 0
+    if ans not in ('1','2','3'): raise RuntimeError('Invalid selection')
+    version=options[int(ans)-1]; name,num=version.split('+'); target=input('  Target apk/aab/ipa/web [aab]: ').strip() or 'aab'
+    if target not in ('apk','aab','ipa','web'): raise RuntimeError('Invalid target')
+    # Pass overrides rather than mutating source or publishing automatically.
+    if input(f'  Build {target} as {version}? [y/N] ').lower()!='y': return 0
+    return run_build(target,['--build-name='+name,'--build-number='+num]+flags)
+
+def extra(cmd,flags):
+    if cmd=='all': return all_build(flags)
+    if cmd=='history': return history()
+    if cmd=='doctor': return doctor()
+    if cmd=='smart-clean': return smart_clean()
+    if cmd=='projects': return projects(flags)
+    if cmd=='release': return release(flags)
+    if cmd=='version': print('Flutter Turbo 3.0.0'); return 0
+    if cmd in ('test','analyze'): project(); return quiet(['flutter',cmd]+flags,'Flutter '+cmd)
+    return 1
+
+def confirm_run(args,label,interactive=False):
+    if not shutil.which(args[0]) and not os.access(args[0],os.X_OK): raise RuntimeError('Tool not found: '+args[0])
+    print('  Command: '+ ' '.join(args))
+    if input('  Continue? [y/N] ').strip().lower()!='y': return 0
+    return sp.call(args) if interactive else quiet(args,label)
+
+def sdkmanager():
+    root=P(os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or (HOME/'Library/Android/sdk' if sys.platform=='darwin' else HOME/'Android/Sdk'))
+    paths=[root/'cmdline-tools/latest/bin/sdkmanager']+sorted(root.glob('cmdline-tools/*/bin/sdkmanager'),reverse=True)
+    for p in paths:
+        if os.access(p,os.X_OK): return str(p)
+    path=shutil.which('sdkmanager')
+    if not path: raise RuntimeError('Install Android SDK Command-line Tools via Android Studio first.')
+    return path
+
+def sdk_action(cmd,flags):
+    if cmd=='sdk': return menu('SDK & UPDATE CENTER',GROUPS[3][2],38)
+    if cmd=='sdk-check':
+        for args in [['flutter','--version'],['java','-version'],['pod','--version'],['xcodebuild','-version'],['brew','outdated'],['fvm','list']]:
+            if shutil.which(args[0]):
+                say('  '+args[0]); sp.call(args)
+        if P('pubspec.yaml').is_file() and shutil.which('flutter'): sp.call(['flutter','pub','outdated'])
+        try: return sp.call([sdkmanager(),'--list'])
+        except RuntimeError as e: say(str(e),33); return 0
+    if cmd=='upgrade':
+        if not flags: return sdk_action('sdk',[])
+        target=flags[0]; mapping={'flutter':'upgrade-flutter','android':'upgrade-android','packages':'packages-upgrade','all':'safe-update'}
+        if target not in mapping: raise RuntimeError('Choose flutter, android, packages or all.')
+        return sdk_action(mapping[target],flags[1:])
+    if cmd=='upgrade-flutter': return confirm_run(['flutter','upgrade'],'Flutter & Dart upgrade')
+    if cmd=='channels':
+        if not flags: return sp.call(['flutter','channel'])
+        if flags[0] not in ('stable','beta','main'): raise RuntimeError('Choose stable, beta or main.')
+        return confirm_run(['flutter','channel',flags[0]],'Switch Flutter channel')
+    if cmd=='fvm': return sp.call(['fvm','list']) if not flags else confirm_run(['fvm']+flags,'FVM',True)
+    if cmd=='android-list': return sp.call([sdkmanager(),'--list'])
+    if cmd=='upgrade-android': return confirm_run([sdkmanager(),'--update'],'Android SDK update',True)
+    if cmd in ('ndk','android-install','android-remove'):
+        package=flags[0] if flags else input('Exact SDK package ID (e.g. ndk;29.0.14206865): ').strip()
+        if not package: return 0
+        if package.startswith('-') or (cmd=='ndk' and not package.startswith('ndk;')): raise RuntimeError('Invalid package ID')
+        return confirm_run([sdkmanager(),'--uninstall' if cmd=='android-remove' else '--install',package],'Android SDK package',True)
+    if cmd=='licenses': return confirm_run(['flutter','doctor','--android-licenses'],'Android licenses',True)
+    if cmd=='packages': project(); return sp.call(['flutter','pub','outdated']+flags)
+    if cmd=='packages-upgrade': project(); return confirm_run(['flutter','pub','upgrade']+flags,'Project dependencies')
+    if cmd=='brew-update': return confirm_run(['brew','update'],'Homebrew metadata')
+    if cmd=='brew-upgrade':
+        package=flags[0] if flags else input('Installed Homebrew formula (e.g. cocoapods): ').strip()
+        if not package or package.startswith('-'): return 0
+        return confirm_run(['brew','upgrade',package],'Homebrew package')
+    if cmd=='xcode':
+        if sys.platform!='darwin': raise RuntimeError('Xcode requires macOS')
+        sp.call(['xcodebuild','-version']); sp.call(['xcrun','simctl','list','runtimes']); return sp.call(['softwareupdate','--list'])
+    if cmd=='ios-runtime': return confirm_run(['xcodebuild','-downloadPlatform','iOS'],'iOS runtime download')
+    if cmd=='safe-update':
+        say('Review each update separately; compatibility is not guaranteed.',33)
+        for target in ('upgrade-flutter','upgrade-android','brew-update'):
+            try:
+                if sdk_action(target,[]): return 1
+            except RuntimeError as e: say(str(e),33)
+        return doctor()
+    if cmd=='update':
+        print('Download and review the official release, then replace the installed executable.'); return sp.call(['open','https://github.com/ahmed-alsarem/flutter-turbo/releases']) if sys.platform=='darwin' else 0
+    raise RuntimeError('Unknown SDK action')
+
+GROUPS=[
+('Build Center',36,[('apk','Android APK'),('aab','Google Play AAB'),('ipa','iOS IPA'),('web','Web Release'),('all','Build all available mobile/web platforms'),('desktop','Desktop build (host platform)')]),
+('Devices & Deployment',35,[('devices','Connected devices (USB / Wi-Fi)'),('wifi','Pair Android wirelessly'),('install','Build & install')]),
+('Development Tools',32,[('dev','Flutter Run / Hot Reload'),('web-dev','Chrome development'),('web-server','Web server'),('pub-get','Get dependencies'),('test','Flutter tests'),('analyze','Dart analyzer'),('packages','Dependency audit')]),
+('SDK & Update Center',94,[('sdk-check','Check installed versions & available updates'),('upgrade-flutter','Upgrade Flutter & Dart'),('channels','List Flutter channels'),('fvm','List FVM SDKs'),('android-list','Android SDK / NDK / tools inventory'),('upgrade-android','Update installed Android SDK packages'),('android-install','Install SDK package by ID'),('ndk','Install NDK version'),('android-remove','Uninstall exact SDK package'),('licenses','Android licenses'),('brew-update','Refresh Homebrew'),('brew-upgrade','Upgrade selected formula (Java / CocoaPods / etc.)'),('xcode','Xcode & iOS runtime inventory'),('ios-runtime','Download iOS runtime'),('packages-upgrade','Upgrade project dependencies'),('safe-update','Guided updates (confirm each)'),('update','Open Turbo releases')]),
+('Storage & Cleanup',33,[('size','Storage dashboard'),('clean','Full Flutter clean'),('cleanup','Clean APK / AAB outputs'),('smart-clean','Selective cleanup')]),
+('Performance & Optimization',93,[('optimize','Optimize Gradle'),('history','Build history & benchmark')]),
+('Doctor & Repair',31,[('doctor','Flutter doctor'),('licenses','Android licenses'),('sdk-check','Environment inventory')]),
+('Project Workspace',34,[('projects','List / switch projects'),('project-add','Register project')]),
+('Release Manager',32,[('release','Version & release builds')]),
+('Settings & About',90,[('version','Version'),('help','Command reference'),('update','Official releases')])]
+SDK_CMDS={x[0] for x in GROUPS[3][2]}|{'sdk','upgrade','packages'}
+old_dispatch=dispatch
+
+def dispatch(cmd,flags):
+    if cmd in SDK_CMDS: return sdk_action(cmd,flags)
+    if cmd=='build':
+        if not flags: return menu('BUILD CENTER',GROUPS[0][2],36)
+        return dispatch(flags[0],flags[1:])
+    if cmd=='desktop':
+        project(); target={'darwin':'macos','linux':'linux','win32':'windows'}.get(sys.platform)
+        if not target or not P(target).is_dir(): raise RuntimeError('Host desktop target is not configured in this project.')
+        return quiet(['flutter','build',target,'--release']+flags,'Building '+target)
+    if cmd=='web-server': project(); return sp.call(['flutter','run','-d','web-server']+flags)
+    if cmd=='pub-get': project(); return quiet(['flutter','pub','get']+flags,'Getting dependencies')
+    if cmd=='project-add': return projects(['add',input('Project path [.]: ').strip() or '.'])
+    if cmd=='help' or cmd in ('--help','-h'):
+        for name,_,items in GROUPS: print(name+': '+', '.join(x[0] for x in items))
+        print('Aliases: build TARGET, sdk, upgrade flutter|android|packages|all, --version'); return 0
+    if cmd=='clean' and not flags: return confirm_run(['flutter','clean'],'Full Flutter clean') if (project() is None) else 1
+    if cmd=='optimize':
+        if input('Add missing global Gradle settings (backup first)? [y/N] ').lower()!='y': return 0
+    return old_dispatch(cmd,flags)
+
+def menu(title,items,tone):
+    while True:
+        say('\n  ╭─ '+title+' ─╮',tone); say('  Project: '+P.cwd().name,90)
+        for i,(_,label) in enumerate(items,1): print('  '+c(f'[{i:02}]',tone)+'  '+label)
+        say('  [00] Back',90)
+        ans=input(c('  ❯ Select: ',tone)).strip()
+        if ans in ('0','00'): return 0
+        if not ans.isdigit() or not 1<=int(ans)<=len(items): say('Invalid selection',31); continue
+        try: dispatch(items[int(ans)-1][0],[])
+        except (RuntimeError,OSError,ValueError,sp.CalledProcessError) as e: say(str(e),31)
+        input('  Enter to return…')
+
+def main():
+    if len(sys.argv)>1: return dispatch(sys.argv[1],sys.argv[2:])
+    while True:
+        say('\n  ╔══════════════════════════════════════╗',36); say('  ⚡ FLUTTER TURBO  /  ULTIMATE v3.0',96); say('  ╚══════════════════════════════════════╝',36)
+        say('  Project: '+P.cwd().name,90)
+        for i,(name,tone,_) in enumerate(GROUPS,1): print('  '+c(f'[{i:02}]',tone)+'  '+name)
+        say('  [00] Exit',90); ans=input(c('  ❯ Select: ',36)).strip()
+        if ans in ('0','00'): return 0
+        if not ans.isdigit() or not 1<=int(ans)<=len(GROUPS): say('Invalid selection',31); continue
+        name,tone,items=GROUPS[int(ans)-1]; menu(name.upper(),items,tone)
+
 if __name__=='__main__':
     try: sys.exit(main())
-    except KeyboardInterrupt: print('\nCancelled.'); sys.exit(130)
+    except (KeyboardInterrupt, EOFError): print('\nCancelled.'); sys.exit(130)
     except (RuntimeError,sp.CalledProcessError,ValueError,OSError) as e: say(str(e),31); sys.exit(1)

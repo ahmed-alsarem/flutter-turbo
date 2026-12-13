@@ -1,12 +1,15 @@
-name: CLI smoke check
+name: CLI checks
 on: [push, pull_request]
 jobs:
   smoke:
-    runs-on: macos-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [macos-latest, ubuntu-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
-      - run: python3 -m py_compile flutter-turbo
-      - run: python3 flutter-turbo --help
+          python-version: '3.11'
+      - run: python -m py_compile flutter-turbo
+      - run: python tests.py
