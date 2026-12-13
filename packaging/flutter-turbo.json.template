@@ -1,0 +1,11 @@
+{
+  "version": "3.0.0",
+  "description": "Flutter development toolkit",
+  "homepage": "https://github.com/ahmed-alsarem/flutter-turbo",
+  "depends": "python",
+  "url": "RELEASE_ASSET_URL",
+  "hash": "RELEASE_ASSET_SHA256",
+  "extract_dir": "flutter-turbo-complete",
+  "bin": [["flutter-turbo.cmd", "flutter-turbo"]],
+  "pre_install": "Set-Content -Path \"$dir\\flutter-turbo.cmd\" -Value '@python \"%~dp0flutter-turbo\" %*' -Encoding ASCII"
+}

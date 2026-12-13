@@ -1,16 +1,38 @@
 #!/usr/bin/env python3
-import sqlite3, datetime, platform as host, os, sys, subprocess as sp, shutil, json, time, re, tempfile, pathlib, signal
+import threading, queue, webbrowser, sqlite3, datetime, platform as host, os, sys, subprocess as sp, shutil, json, time, re, tempfile, pathlib, signal
 P=pathlib.Path; HOME=P.home(); tty=sys.stdout.isatty(); color=tty and 'NO_COLOR' not in os.environ
+
+if os.name == 'nt':
+    try:
+        import ctypes
+        k=ctypes.windll.kernel32; h=k.GetStdHandle(-11); mode=ctypes.c_ulong()
+        color=color and bool(k.GetConsoleMode(h,ctypes.byref(mode)) and k.SetConsoleMode(h,mode.value|4))
+        for stream in (sys.stdout,sys.stderr): stream.reconfigure(encoding='utf-8',errors='replace')
+    except (OSError,AttributeError): color=False
+
+def android_root():
+    default = HOME/'Library/Android/sdk' if sys.platform=='darwin' else P(os.environ.get('LOCALAPPDATA',str(HOME/'AppData/Local')))/'Android/Sdk' if os.name=='nt' else HOME/'Android/Sdk'
+    return P(os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or default)
 
 def c(s,n=36): return f'\033[{n}m{s}\033[0m' if color else str(s)
 def say(s,n=36): print(c(s,n),flush=True)
 def project():
     if not P('pubspec.yaml').is_file(): raise RuntimeError('Run inside a Flutter project (pubspec.yaml missing).')
     if not shutil.which('flutter'): raise RuntimeError('Flutter not found in PATH.')
-def capture(args): return sp.check_output(args,text=True,stderr=sp.PIPE)
+def native_args(args):
+    if os.name!='nt': return args
+    exe=shutil.which(str(args[0])) or str(args[0]); args=[exe]+list(map(str,args[1:]))
+    if exe.lower().endswith(('.bat','.cmd')):
+        # Batch files run through cmd.exe; reject shell metacharacters in user arguments.
+        if any(re.search(r'[&|<>^%!"\r\n()]',a) for a in args[1:]): raise RuntimeError('Unsafe Windows batch argument; use a path/flag without shell metacharacters.')
+        if re.search(r'[&|<>^%!"\r\n]',exe): raise RuntimeError('Unsafe batch executable path.')
+    return args
+
+def capture(args): return sp.check_output(native_args(args),text=True,encoding='utf-8',errors='replace',stderr=sp.PIPE)
+def call(args,**kw): return sp.call(native_args(args),**kw)
 def adb_path():
-    for x in [shutil.which('adb'), str(P(os.environ.get('ANDROID_HOME',os.environ.get('ANDROID_SDK_ROOT',str(HOME/'Library/Android/sdk'))))/'platform-tools/adb')]:
-        if x and os.access(x,os.X_OK): return x
+    for x in [shutil.which('adb'), str(android_root()/'platform-tools'/('adb.exe' if os.name=='nt' else 'adb'))]:
+        if x and P(x).is_file(): return x
     return None
 
 def devices():
@@ -28,48 +50,66 @@ def choose():
 
 def quiet(args,label):
     start=time.monotonic(); stage=label; frames='⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏'; lines=[]; matched=[]; proc=None
-    # Disk-backed temporary log is removed automatically; no persistent build log.
-    with tempfile.TemporaryFile(mode='w+b') as log:
-        proc=sp.Popen(args,stdout=log,stderr=sp.STDOUT,start_new_session=True)
-        pos=0; pending=''; tick=0
+    # Stream bounded output in memory; no Unix-only pread or temporary build log.
+    proc=sp.Popen(native_args(args),stdout=sp.PIPE,stderr=sp.STDOUT,creationflags=sp.CREATE_NEW_PROCESS_GROUP if os.name=='nt' else 0,start_new_session=os.name!='nt')
+    q=queue.Queue(maxsize=128)
+    def reader():
         try:
+            import codecs
+            decoder=codecs.getincrementaldecoder('utf-8')('replace')
             while True:
-                # pread does not change the child's shared file offset
-                data=os.pread(log.fileno(),65536,pos); pos+=len(data); pending+=data.decode('utf-8','replace'); chunks=re.split(r'[\r\n]',pending); pending=chunks.pop()
-                for line in chunks:
-                    if 'Running Gradle task' in line: stage='Gradle · compiling / packaging'
-                    elif 'Running Xcode build' in line: stage='Xcode · compiling / signing'
-                    elif 'Resolving dependencies' in line: stage='Resolving dependencies'
-                    elif 'Installing' in line: stage='Installing on device'
-                    elif 'Compiling' in line and 'web' in line.lower(): stage='Web · compiling / optimizing'
-                    elif 'Archiving' in line: stage='Archiving iOS'
-                    elif 'Built ' in line: stage='Build artifact ready'
-                    if re.search(r'error[: ]|exception|failure:|what went wrong|failed|^\s*\* |^e:|^fatal:',line,re.I): matched.append(line)
-                    lines.append(line); lines=lines[-100:]; matched=matched[-100:]
-                elapsed=int(time.monotonic()-start); msg=f'{frames[tick%len(frames)]} {stage}  |  {elapsed//60:02}:{elapsed%60:02}'
-                if tty: print('\r\033[2K'+c(msg,36),end='',flush=True)
-                elif tick%60==0: print(msg,flush=True)
-                tick+=1
-                if proc.poll() is not None and not data: break
-                time.sleep(.12)
-        except KeyboardInterrupt:
+                data=proc.stdout.read1(4096)
+                if not data: break
+                q.put(decoder.decode(data))
+            q.put(decoder.decode(b'',final=True))
+        finally: q.put(None)
+    threading.Thread(target=reader,daemon=True).start()
+    pending=''; tick=0
+    try:
+        while True:
+            try: data=q.get(timeout=.12)
+            except queue.Empty: data=''
+            if data is None: break
+            pending+=data; chunks=re.split(r'[\r\n]',pending); pending=chunks.pop()
+            if len(pending)>65536: chunks.append(pending[:65536]); pending=pending[-4096:]
+            for line in chunks:
+                if 'Running Gradle task' in line: stage='Gradle · compiling / packaging'
+                elif 'Running Xcode build' in line: stage='Xcode · compiling / signing'
+                elif 'Resolving dependencies' in line: stage='Resolving dependencies'
+                elif 'Installing' in line: stage='Installing on device'
+                elif 'Compiling' in line and 'web' in line.lower(): stage='Web · compiling / optimizing'
+                elif 'Archiving' in line: stage='Archiving iOS'
+                elif 'Built ' in line: stage='Build artifact ready'
+                if re.search(r'error[: ]|exception|failure:|what went wrong|failed|^\s*\* |^e:|^fatal:',line,re.I): matched.append(line)
+                lines.append(line); lines=lines[-100:]; matched=matched[-100:]
+            elapsed=int(time.monotonic()-start); msg=f'{frames[tick%len(frames)]} {stage}  |  {elapsed//60:02}:{elapsed%60:02}'
+            if tty and color: print('\r\033[2K'+c(msg,36),end='',flush=True)
+            elif tick%60==0: print(msg,flush=True)
+            tick+=1
+        proc.wait()
+    except KeyboardInterrupt:
+        if os.name=='nt':
+            sp.run(['taskkill','/PID',str(proc.pid),'/T','/F'],stdout=sp.DEVNULL,stderr=sp.DEVNULL); proc.kill() if proc.poll() is None else None
+        else:
             os.killpg(proc.pid,signal.SIGINT)
             try: proc.wait(timeout=5)
-            except sp.TimeoutExpired: os.killpg(proc.pid,signal.SIGKILL); proc.wait()
-            raise
-        finally:
-            if tty: print('\r\033[2K',end='',flush=True)
-        if pending: lines.append(pending)
-        if proc.returncode:
-            say(f'  ✗ {label} failed ({proc.returncode}) · {elapsed}s',31)
-            # Print failure context only, including multiline compiler diagnostics.
-            for line in lines[-70:]:
-                if line.strip(): print(line,file=sys.stderr)
-            for line in matched:
-                if line not in lines[-70:]: print(line,file=sys.stderr)
-            return proc.returncode if proc.returncode>0 else 1
-        say(f'  ✓ {label} completed · {elapsed//60}m {elapsed%60}s',32)
-        return 0
+            except sp.TimeoutExpired: os.killpg(proc.pid,signal.SIGKILL)
+        proc.wait(); raise
+    finally:
+        if tty and color: print('\r\033[2K',end='',flush=True)
+        proc.stdout.close()
+    elapsed=int(time.monotonic()-start)
+    if pending: lines.append(pending)
+    if proc.returncode:
+        say(f'  ✗ {label} failed ({proc.returncode}) · {elapsed}s',31)
+        # Print failure context only, including multiline compiler diagnostics.
+        for line in lines[-70:]:
+            if line.strip(): print(line,file=sys.stderr)
+        for line in matched:
+            if line not in lines[-70:]: print(line,file=sys.stderr)
+        return proc.returncode if proc.returncode>0 else 1
+    say(f'  ✓ {label} completed · {elapsed//60}m {elapsed%60}s',32)
+    return 0
 
 def run_build_original(kind,flags):
     project(); args={'apk':['apk','--release','--target-platform','android-arm64'],'aab':['appbundle','--release'],'ipa':['ipa','--release'],'web':['web','--release']}[kind]; rc=quiet(['flutter','build']+args+flags,f'Building {kind.upper()}')
@@ -92,7 +132,14 @@ def install(flags):
         # Let Flutter select ABI for the chosen device, including x86 emulators.
         rc=quiet(['flutter','build','apk',mode]+flags,'Building Android APK')
         if rc: return rc
-        return quiet(['flutter','install','-d',d['id'],mode],'Installing APK')
+        paths=sorted(P('build/app/outputs/flutter-apk').glob('*.apk'))
+        if not paths: raise RuntimeError('No APK outputs found.')
+        if len(paths)==1: return deploy_apk(paths[0],d)
+        for i,path in enumerate(paths,1): print(f'  [{i}] {path.name}')
+        ans=input('  Choose APK (verify flavor and ABI; 0 cancels): ').strip()
+        if ans in ('','0'): return 0
+        if not ans.isdigit() or not 1<=int(ans)<=len(paths): raise RuntimeError('Invalid APK selection')
+        return deploy_apk(paths[int(ans)-1],d)
     rc=quiet(['flutter','build','ios',mode]+(['--simulator'] if d.get('emulator') else [])+flags,'Building iOS app')
     if rc: return rc
     return quiet(['flutter','install','-d',d['id'],mode],'Installing iOS app')
@@ -103,10 +150,10 @@ def wifi():
     say('Android 11+: enable Wireless debugging → Pair device with pairing code.',33)
     endpoint=input('Pairing IP:port (Enter to skip pairing): ').strip()
     if endpoint:
-        if sp.call([adb,'pair',endpoint]): return 1
+        if call([adb,'pair',endpoint]): return 1
     endpoint=input('Connection IP:port (main Wireless debugging screen): ').strip()
     if not endpoint: return 0
-    return sp.call([adb,'connect',endpoint])
+    return call([adb,'connect',endpoint])
 
 def optimize():
     f=HOME/'.gradle/gradle.properties'; f.parent.mkdir(parents=True,exist_ok=True); f.touch(exist_ok=True); backup=f.with_name(f.name+'.turbo-backup.'+time.strftime('%Y%m%d-%H%M%S')); shutil.copy2(f,backup); old=f.read_text()
@@ -115,9 +162,27 @@ def optimize():
             if re.search(r'^\s*'+re.escape(k)+r'\s*[:=]',old,re.M): say('  • Preserved '+k,33)
             else: out.write(f'\n{k}={v}\n'); say('  ✓ '+k,32)
     print('Backup:',backup)
+def tree_size(path):
+    total=0
+    for folder,dirs,files in os.walk(path,followlinks=False):
+        dirs[:]=[d for d in dirs if not is_link(P(folder)/d)]
+        for f in files:
+            try:
+                item=P(folder)/f
+                if not is_link(item): total+=item.stat().st_size
+            except OSError: pass
+    return total
+
+def is_link(path):
+    try: return path.is_symlink() or bool(getattr(path.lstat(),'st_file_attributes',0)&1024)
+    except OSError: return True
+
 def size():
-    for p in [HOME/'.gradle',HOME/'.pub-cache',HOME/'Library/Developer/Xcode/DerivedData',HOME/'Library/Android/sdk',P('.dart_tool'),P('build')]:
-        if p.exists(): sp.call(['du','-sh',str(p)])
+    paths=[P(os.environ.get('GRADLE_USER_HOME',str(HOME/'.gradle'))),P(os.environ.get('PUB_CACHE',str(P(os.environ.get('LOCALAPPDATA',str(HOME/'AppData/Local')))/'Pub/Cache' if os.name=='nt' else HOME/'.pub-cache'))),android_root(),P('.dart_tool'),P('build')]
+    if sys.platform=='darwin': paths.append(HOME/'Library/Developer/Xcode/DerivedData')
+    for p in paths:
+        if p.exists(): print(f'  {tree_size(p)/1048576:,.1f} MiB  {p}')
+    return 0
 def cleanup():
     project(); files=[p for p in P('build/app/outputs').rglob('*') if p.is_file() and p.suffix in ('.apk','.aab')]; print('\n'.join(map(str,files)) or 'No APK/AAB outputs.')
     if files and input('Delete these outputs only? [y/N] ').lower()=='y':
@@ -142,13 +207,13 @@ def dispatch(cmd,flags):
     if cmd=='--version': return extra('version',flags)
     if cmd in ('apk','aab','ipa','web'): return run_build(cmd,flags)
     if cmd=='web-dev':
-        project(); return sp.call(['flutter','run','-d','chrome']+flags)
+        project(); return call(['flutter','run','-d','chrome']+flags)
     if cmd=='install': return install(flags)
     if cmd=='devices':
         for d in devices(): print(c(d['name'],36),d['id'],d.get('connectionInterface','Unknown'),d['targetPlatform'])
     elif cmd=='wifi': return wifi()
     elif cmd=='dev':
-        d=choose(); return sp.call(['flutter','run','-d',d['id']]+flags) if d else 0
+        d=choose(); return call(['flutter','run','-d',d['id']]+flags) if d else 0
     elif cmd=='size': size()
     elif cmd=='optimize': optimize()
     elif cmd=='cleanup': cleanup()
@@ -209,7 +274,7 @@ def doctor():
         path=shutil.which(name); say(f'  {name:12} '+(path or 'not on PATH'),32 if path else 33)
     say('  adb          '+str(adb_path() or 'not found'),32 if adb_path() else 33)
     if not shutil.which('flutter'): return 1
-    return sp.call(['flutter','doctor','-v'])
+    return call(['flutter','doctor','-v'])
 
 def smart_clean():
     project(); root=P.cwd().resolve(); candidates=[]
@@ -271,11 +336,12 @@ def confirm_run(args,label,interactive=False):
     if not shutil.which(args[0]) and not os.access(args[0],os.X_OK): raise RuntimeError('Tool not found: '+args[0])
     print('  Command: '+ ' '.join(args))
     if input('  Continue? [y/N] ').strip().lower()!='y': return 0
-    return sp.call(args) if interactive else quiet(args,label)
+    return call(args) if interactive else quiet(args,label)
 
 def sdkmanager():
-    root=P(os.environ.get('ANDROID_HOME') or os.environ.get('ANDROID_SDK_ROOT') or (HOME/'Library/Android/sdk' if sys.platform=='darwin' else HOME/'Android/Sdk'))
-    paths=[root/'cmdline-tools/latest/bin/sdkmanager']+sorted(root.glob('cmdline-tools/*/bin/sdkmanager'),reverse=True)
+    root=android_root()
+    name='sdkmanager.bat' if os.name=='nt' else 'sdkmanager'
+    paths=[root/'cmdline-tools/latest/bin'/name]+sorted(root.glob('cmdline-tools/*/bin/'+name),reverse=True)
     for p in paths:
         if os.access(p,os.X_OK): return str(p)
     path=shutil.which('sdkmanager')
@@ -287,9 +353,9 @@ def sdk_action(cmd,flags):
     if cmd=='sdk-check':
         for args in [['flutter','--version'],['java','-version'],['pod','--version'],['xcodebuild','-version'],['brew','outdated'],['fvm','list']]:
             if shutil.which(args[0]):
-                say('  '+args[0]); sp.call(args)
-        if P('pubspec.yaml').is_file() and shutil.which('flutter'): sp.call(['flutter','pub','outdated'])
-        try: return sp.call([sdkmanager(),'--list'])
+                say('  '+args[0]); call(args)
+        if P('pubspec.yaml').is_file() and shutil.which('flutter'): call(['flutter','pub','outdated'])
+        try: return call([sdkmanager(),'--list'])
         except RuntimeError as e: say(str(e),33); return 0
     if cmd=='upgrade':
         if not flags: return sdk_action('sdk',[])
@@ -298,11 +364,11 @@ def sdk_action(cmd,flags):
         return sdk_action(mapping[target],flags[1:])
     if cmd=='upgrade-flutter': return confirm_run(['flutter','upgrade'],'Flutter & Dart upgrade')
     if cmd=='channels':
-        if not flags: return sp.call(['flutter','channel'])
+        if not flags: return call(['flutter','channel'])
         if flags[0] not in ('stable','beta','main'): raise RuntimeError('Choose stable, beta or main.')
         return confirm_run(['flutter','channel',flags[0]],'Switch Flutter channel')
-    if cmd=='fvm': return sp.call(['fvm','list']) if not flags else confirm_run(['fvm']+flags,'FVM',True)
-    if cmd=='android-list': return sp.call([sdkmanager(),'--list'])
+    if cmd=='fvm': return call(['fvm','list']) if not flags else confirm_run(['fvm']+flags,'FVM',True)
+    if cmd=='android-list': return call([sdkmanager(),'--list'])
     if cmd=='upgrade-android': return confirm_run([sdkmanager(),'--update'],'Android SDK update',True)
     if cmd in ('ndk','android-install','android-remove'):
         package=flags[0] if flags else input('Exact SDK package ID (e.g. ndk;29.0.14206865): ').strip()
@@ -310,7 +376,7 @@ def sdk_action(cmd,flags):
         if package.startswith('-') or (cmd=='ndk' and not package.startswith('ndk;')): raise RuntimeError('Invalid package ID')
         return confirm_run([sdkmanager(),'--uninstall' if cmd=='android-remove' else '--install',package],'Android SDK package',True)
     if cmd=='licenses': return confirm_run(['flutter','doctor','--android-licenses'],'Android licenses',True)
-    if cmd=='packages': project(); return sp.call(['flutter','pub','outdated']+flags)
+    if cmd=='packages': project(); return call(['flutter','pub','outdated']+flags)
     if cmd=='packages-upgrade': project(); return confirm_run(['flutter','pub','upgrade']+flags,'Project dependencies')
     if cmd=='brew-update': return confirm_run(['brew','update'],'Homebrew metadata')
     if cmd=='brew-upgrade':
@@ -319,7 +385,7 @@ def sdk_action(cmd,flags):
         return confirm_run(['brew','upgrade',package],'Homebrew package')
     if cmd=='xcode':
         if sys.platform!='darwin': raise RuntimeError('Xcode requires macOS')
-        sp.call(['xcodebuild','-version']); sp.call(['xcrun','simctl','list','runtimes']); return sp.call(['softwareupdate','--list'])
+        call(['xcodebuild','-version']); call(['xcrun','simctl','list','runtimes']); return call(['softwareupdate','--list'])
     if cmd=='ios-runtime': return confirm_run(['xcodebuild','-downloadPlatform','iOS'],'iOS runtime download')
     if cmd=='safe-update':
         say('Review each update separately; compatibility is not guaranteed.',33)
@@ -329,7 +395,7 @@ def sdk_action(cmd,flags):
             except RuntimeError as e: say(str(e),33)
         return doctor()
     if cmd=='update':
-        print('Download and review the official release, then replace the installed executable.'); return sp.call(['open','https://github.com/ahmed-alsarem/flutter-turbo/releases']) if sys.platform=='darwin' else 0
+        print('Download and review the official release, then replace the installed executable.'); return 0 if webbrowser.open('https://github.com/ahmed-alsarem/flutter-turbo/releases') else 1
     raise RuntimeError('Unknown SDK action')
 
 GROUPS=[
@@ -355,7 +421,7 @@ def dispatch(cmd,flags):
         project(); target={'darwin':'macos','linux':'linux','win32':'windows'}.get(sys.platform)
         if not target or not P(target).is_dir(): raise RuntimeError('Host desktop target is not configured in this project.')
         return quiet(['flutter','build',target,'--release']+flags,'Building '+target)
-    if cmd=='web-server': project(); return sp.call(['flutter','run','-d','web-server']+flags)
+    if cmd=='web-server': project(); return call(['flutter','run','-d','web-server']+flags)
     if cmd=='pub-get': project(); return quiet(['flutter','pub','get']+flags,'Getting dependencies')
     if cmd=='project-add': return projects(['add',input('Project path [.]: ').strip() or '.'])
     if cmd=='help' or cmd in ('--help','-h'):
@@ -381,7 +447,7 @@ def menu(title,items,tone):
 def main():
     if len(sys.argv)>1: return dispatch(sys.argv[1],sys.argv[2:])
     while True:
-        say('\n  ╔══════════════════════════════════════╗',36); say('  ⚡ FLUTTER TURBO  /  ULTIMATE v3.0',96); say('  ╚══════════════════════════════════════╝',36)
+        say('\n  ╔══════════════════════════════════════╗',36); say('  ⚡ FLUTTER TURBO  /  GLOBAL v3.0',96); say('  ╚══════════════════════════════════════╝',36)
         say('  Project: '+P.cwd().name,90)
         for i,(name,tone,_) in enumerate(GROUPS,1): print('  '+c(f'[{i:02}]',tone)+'  '+name)
         say('  [00] Exit',90); ans=input(c('  ❯ Select: ',36)).strip()
@@ -389,7 +455,836 @@ def main():
         if not ans.isdigit() or not 1<=int(ans)<=len(GROUPS): say('Invalid selection',31); continue
         name,tone,items=GROUPS[int(ans)-1]; menu(name.upper(),items,tone)
 
-if __name__=='__main__':
-    try: sys.exit(main())
-    except (KeyboardInterrupt, EOFError): print('\nCancelled.'); sys.exit(130)
-    except (RuntimeError,sp.CalledProcessError,ValueError,OSError) as e: say(str(e),31); sys.exit(1)
+
+# Workspace discovery and explicit post-build deployment.
+def is_flutter_project(path):
+    try:
+        text=(path/'pubspec.yaml').read_text(errors='replace')
+        return bool(re.search(r'^\s*sdk:\s*flutter\s*(?:#.*)?$',text,re.M)) and (path/'lib').is_dir()
+    except OSError: return False
+
+def discover_projects(root,query=''):
+    root=P(root).expanduser().resolve()
+    if not root.is_dir(): raise RuntimeError('Search folder does not exist.')
+    found=[]; skip={'build','.dart_tool','.git','node_modules','Pods','.gradle','.pub-cache','Library','Applications','vendor','ephemeral'}
+    for folder,dirs,files in os.walk(root,followlinks=False):
+        dirs[:]=sorted(d for d in dirs if d.casefold() not in {x.casefold() for x in skip}|{'windows','program files','program files (x86)','programdata','appdata','system volume information','$recycle.bin'} and not d.startswith('.') and not is_link(P(folder)/d))
+        path=P(folder)
+        if 'pubspec.yaml' in files and is_flutter_project(path) and query.casefold() in str(path).casefold(): found.append(path)
+    return found
+
+def scan_roots():
+    if os.name=='nt':
+        import ctypes, string
+        mask=ctypes.windll.kernel32.GetLogicalDrives()
+        return [P(letter+':/') for i,letter in enumerate(string.ascii_uppercase) if mask & (1<<i) and ctypes.windll.kernel32.GetDriveTypeW(letter+':/') in (2,3)]
+    roots=[HOME]
+    for base in ([P('/Volumes')] if sys.platform=='darwin' else [P('/media'),P('/mnt'),P('/run/media')]):
+        try: roots.extend(x for x in base.iterdir() if x.is_dir() and not is_link(x))
+        except OSError: pass
+    return roots
+
+def search_projects(flags):
+    root=flags[0] if flags else input('  Search folder [~/Downloads]: ').strip() or '~/Downloads'
+    query=flags[1] if len(flags)>1 else input('  Name filter (Enter for all): ').strip()
+    say('  Searching for Flutter projects…',36)
+    found=sorted(set(p for folder in (scan_roots() if root=='--all' else [root]) for p in discover_projects(folder,query)),key=str)
+    for i,path in enumerate(found,1): print(f'  {c(f"[{i:02}]",36)} {path.name}  {path}')
+    if not found: say('  No Flutter projects found.',33); return 0
+    ans=input('  Select project, A to register all, 0 to cancel: ').strip().lower()
+    if ans in ('','0'): return 0
+    if ans=='a': selected=found
+    elif ans.isdigit() and 1<=int(ans)<=len(found): selected=[found[int(ans)-1]]
+    else: raise RuntimeError('Invalid selection')
+    with db() as conn: conn.executemany('INSERT OR IGNORE INTO projects VALUES (?)',[(str(x),) for x in selected])
+    say(f'  Registered {len(selected)} project(s).',32)
+    if ans!='a':
+        os.chdir(selected[0]); say('  Active project: '+str(P.cwd()),32)
+        if len(sys.argv)>1: sys.argv=[sys.argv[0]]; return main()
+    return 0
+
+def apk_package(apk):
+    root=android_root()
+    candidates=[shutil.which('aapt2'),shutil.which('aapt')]+[str(x) for x in sorted(root.glob('build-tools/*/aapt*'),reverse=True) if x.name in ('aapt','aapt2','aapt.exe','aapt2.exe')]
+    for exe in candidates:
+        if not exe or not os.access(exe,os.X_OK): continue
+        try:
+            out=capture([exe,'dump','badging',str(apk)])
+            m=re.search(r"^package: name='([A-Za-z0-9_.]+)'",out,re.M)
+            if m: return m.group(1)
+        except (OSError,sp.CalledProcessError): pass
+    raise RuntimeError('Cannot verify APK application ID. Install Android SDK Build Tools. No app was removed.')
+
+def deploy_apk(apk,device):
+    adb=adb_path()
+    if not adb: raise RuntimeError('ADB not found.')
+    prefix=[adb,'-s',device['id']]
+    args=prefix+['install','-r',str(apk)]
+    result=sp.run(native_args(args),text=True,stdout=sp.PIPE,stderr=sp.STDOUT)
+    if result.returncode==0: say('  ✓ APK installed',32); return 0
+    say(result.stdout.strip(),31)
+    if 'INSTALL_FAILED_UPDATE_INCOMPATIBLE' not in result.stdout: return result.returncode or 1
+    package=apk_package(apk)
+    say('  Signature conflict: installed app may be signed by Google Play or another key.',33)
+    say('  WARNING: uninstalling '+package+' removes its local app data on '+device.get('name',device['id'])+'.',31)
+    if input('  Type the exact package ID to uninstall and retry (Enter cancels): ').strip()!=package: return 1
+    if quiet(prefix+['uninstall',package],'Uninstalling '+package): return 1
+    return quiet(args,'Installing replacement APK')
+
+def post_build(kind,flags,explicit=False):
+    if kind not in ('apk','ipa') or (not explicit and not sys.stdin.isatty()): return 0
+    if kind=='ipa':
+        say('  IPA ready. For direct device installation use Devices > Build & install (requires development signing).',33); return 0
+    paths=sorted(P('build/app/outputs/flutter-apk').glob('*.apk'))
+    if not paths: say('  No APK outputs found.',33); return 0
+    try: ds=[d for d in devices() if str(d.get('targetPlatform','')).startswith('android')]
+    except (RuntimeError,OSError,ValueError,sp.CalledProcessError) as e:
+        say('  Device discovery unavailable: '+str(e),33); return 1 if explicit else 0
+    if not ds: say('  No Android devices available. Connect USB or Wi-Fi and use Install existing APK.',33); return 0
+    say('  Available Android devices:')
+    for i,d in enumerate(ds,1): print(f'  [{i}] {d.get("name")} · {d.get("connectionInterface") or "Unknown transport"} · {d["id"]}')
+    ans=input('  Install on device [0 to skip]: ').strip()
+    if ans in ('','0'): return 0
+    if not ans.isdigit() or not 1<=int(ans)<=len(ds): raise RuntimeError('Invalid device selection')
+    device=ds[int(ans)-1]
+    say('  Choose APK (verify flavor and ABI):')
+    for i,path in enumerate(paths,1): print(f'  [{i}] {path.name} ({path.stat().st_size/1048576:.1f} MiB)')
+    ans=input('  APK [0 to skip]: ').strip()
+    if ans in ('','0'): return 0
+    if not ans.isdigit() or not 1<=int(ans)<=len(paths): raise RuntimeError('Invalid APK selection')
+    return deploy_apk(paths[int(ans)-1],device)
+
+_previous_dispatch=dispatch
+def dispatch(cmd,flags):
+    if cmd=='project-search': return search_projects(flags)
+    if cmd=='projects' and flags and flags[0]=='search': return search_projects(flags[1:])
+    if cmd=='install-apk': return post_build('apk',[],explicit=True)
+    if cmd=='apk':
+        no_install='--no-install' in flags
+        flags=[f for f in flags if f!='--no-install']
+        rc=_previous_dispatch(cmd,flags)
+        if not rc and not no_install: return post_build(cmd,flags)
+        return rc
+    return _previous_dispatch(cmd,flags)
+GROUPS[1][2].append(('install-apk','Install existing APK / resolve signing conflict'))
+GROUPS[7][2].append(('project-search','Search / discover Flutter projects'))
+# Release center: no stored secrets, no automatic publication.
+import plistlib
+
+def apple_host():
+    if sys.platform != 'darwin': raise RuntimeError('Apple release tools require macOS and Xcode.')
+    if not shutil.which('xcrun'): raise RuntimeError('Xcode command line tools are missing.')
+
+def pick_artifact(pattern, suffix, supplied=None):
+    if supplied:
+        path=P(supplied).expanduser().resolve()
+        if path.suffix!=suffix or not (path.is_dir() if suffix=='.xcarchive' else path.is_file()): raise RuntimeError('Invalid artifact: '+str(path))
+        return path
+    paths=sorted(P.cwd().glob(pattern),key=lambda p:p.stat().st_mtime,reverse=True)
+    if not paths: raise RuntimeError('No '+suffix+' found. Build first or provide an explicit path.')
+    for i,p in enumerate(paths,1): print(f'  [{i:02}] {p.relative_to(P.cwd())}')
+    ans=input('  Choose artifact (0 cancel): ').strip()
+    if ans in ('','0'): return None
+    if not ans.isdigit() or not 1<=int(ans)<=len(paths): raise RuntimeError('Invalid artifact selection')
+    return paths[int(ans)-1].resolve()
+
+def archive_build(flags):
+    apple_host(); project()
+    if not P('ios').is_dir(): raise RuntimeError('iOS target is missing.')
+    if any(f.startswith(('--export','--no-codesign','--no-archive')) for f in flags): raise RuntimeError('Use signed archive build flags only.')
+    start=time.monotonic(); rc=1
+    try:
+        rc=quiet(['flutter','build','ipa','--release']+flags,'Building iOS archive and IPA')
+        if not rc: say('  Archives: '+str(P('build/ios/archive').resolve()),32)
+        return rc
+    finally: record('archive',time.monotonic()-start,rc)
+
+def export_archive(flags):
+    apple_host(); project()
+    if len(flags)>2: raise RuntimeError('Usage: export-archive [archive] [ExportOptions.plist]')
+    archive=pick_artifact('build/ios/archive/*.xcarchive','.xcarchive',flags[0] if flags else None)
+    if archive is None: return 0
+    opts=P(flags[1] if len(flags)>1 else input('  ExportOptions.plist path: ').strip()).expanduser().resolve()
+    if not opts.is_file(): raise RuntimeError('Provide an ExportOptions.plist exported by Xcode for App Store distribution.')
+    with opts.open('rb') as f: config=plistlib.load(f)
+    if config.get('method') not in ('app-store','app-store-connect') or config.get('destination','export')!='export': raise RuntimeError('Use App Store export options with destination=export (not upload).')
+    out=P('build/ios/turbo-export')/datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f'); out=out.resolve()
+    rc=quiet(['xcodebuild','-exportArchive','-archivePath',str(archive),'-exportPath',str(out),'-exportOptionsPlist',str(opts)],'Exporting App Store IPA')
+    if not rc: say('  Export: '+str(out),32)
+    return rc
+
+def apple_upload(flags,validate=False):
+    apple_host(); project()
+    if len(flags)>1: raise RuntimeError('Supply one IPA path only.')
+    ipa=pick_artifact('build/ios/**/*.ipa','.ipa',flags[0] if flags else None)
+    if ipa is None: return 0
+    key=os.environ.get('ASC_KEY_ID') or input('  App Store Connect API Key ID: ').strip()
+    issuer=os.environ.get('ASC_ISSUER_ID') or input('  Issuer ID: ').strip()
+    if not re.fullmatch(r'[A-Za-z0-9]+',key) or not re.fullmatch(r'[0-9a-fA-F-]{36}',issuer): raise RuntimeError('Invalid team API key / issuer ID.')
+    say('  IPA: '+str(ipa)); say('  Ensure AuthKey_'+key+'.p8 is in ~/.appstoreconnect/private_keys or another altool-supported key directory.',33)
+    if not validate and input('  Type UPLOAD to send this IPA to Apple: ').strip()!='UPLOAD': return 0
+    rc=quiet(['xcrun','altool','--validate-app' if validate else '--upload-app','-f',str(ipa),'-t','ios','--apiKey',key,'--apiIssuer',issuer], 'Validating IPA' if validate else 'Uploading IPA to Apple')
+    if not rc and not validate: say('  Upload accepted. Apple processing and TestFlight distribution are separate. https://appstoreconnect.apple.com/',32)
+    return rc
+
+def testflight(flags):
+    apple_host(); project()
+    if flags and flags[0]=='--upload-only': return apple_upload(flags[1:])
+    if input('  Build signed App Store IPA? [y/N] ').strip().lower()!='y': return 0
+    before={p.resolve():p.stat().st_mtime_ns for p in P('build/ios/ipa').glob('*.ipa')}
+    rc=run_build('ipa',flags)
+    if rc: return rc
+    fresh=[p.resolve() for p in P('build/ios/ipa').glob('*.ipa') if before.get(p.resolve())!=p.stat().st_mtime_ns]
+    if len(fresh)!=1: raise RuntimeError('Cannot identify a unique new IPA. Use upload-ipa with an explicit file path.')
+    return apple_upload([str(fresh[0])])
+
+def archive_manager(flags):
+    apple_host(); project(); archive=pick_artifact('build/ios/archive/*.xcarchive','.xcarchive',flags[0] if flags else None)
+    if archive is None: return 0
+    print('  '+str(archive)); call(['du','-sh',str(archive)])
+    ans=input('  [O] Open in Xcode  [E] Export IPA  [D] Delete  [0] Back: ').strip().lower()
+    if ans=='o': return call(['open',str(archive)])
+    if ans=='e': return export_archive([str(archive)])
+    if ans=='d':
+        if not archive.is_relative_to(P('build/ios/archive').resolve()): raise RuntimeError('Deletion restricted to project archive directory.')
+        if input('  Type DELETE '+archive.name+' to permanently remove: ').strip()=='DELETE '+archive.name: shutil.rmtree(archive); say('  Archive deleted',32)
+    return 0
+
+def play_upload(flags):
+    project()
+    if not shutil.which('fastlane'): raise RuntimeError('Install fastlane first (https://docs.fastlane.tools/).')
+    track=flags[0] if flags else input('  Track ID [internal]: ').strip() or 'internal'
+    if track=='closed': track=input('  Exact closed testing track ID: ').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+',track): raise RuntimeError('Invalid track ID')
+    aab=pick_artifact('build/app/outputs/bundle/**/*.aab','.aab',flags[1] if len(flags)>1 else None)
+    if aab is None: return 0
+    package=input('  Google Play application ID: ').strip()
+    if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+',package): raise RuntimeError('Invalid application ID')
+    key=P(os.environ.get('PLAY_JSON_KEY') or input('  Service account JSON key path: ').strip()).expanduser().resolve()
+    if not key.is_file(): raise RuntimeError('Service account key not found')
+    say(f'  Draft only: {package} / {track} / {aab.name}',33)
+    if input('  Type UPLOAD to create draft release: ').strip()!='UPLOAD': return 0
+    rc=quiet(['fastlane','supply','--aab',str(aab),'--package_name',package,'--json_key',str(key),'--track',track,'--release_status','draft','--skip_upload_metadata','true','--skip_upload_images','true','--skip_upload_screenshots','true','--skip_upload_changelogs','true'],'Uploading Google Play draft')
+    if not rc: say('  Draft uploaded. Review and roll out manually: https://play.google.com/console/',32)
+    return rc
+
+RELEASE_APPLE=[('archive','Build iOS archive + IPA (.xcarchive)'),('ipa','Build App Store IPA'),('testflight','Build & upload TestFlight'),('upload-ipa','Upload existing IPA'),('export-archive','Export existing archive to IPA'),('validate-ipa','Validate IPA with Apple'),('archives','Manage / open archives in Xcode'),('organizer','Open Xcode (Window > Organizer)')]
+RELEASE_PLAY=[('aab','Build Google Play AAB'),('play-internal','Upload internal testing draft'),('play-closed','Upload closed testing draft'),('play-production','Upload production draft')]
+RELEASE_UTIL=[('release-version','Version overrides & release build'),('history','Build history'),('signing','Inspect local signing identities')]
+GROUPS[8][2][:]=[('release-apple','Apple App Store / TestFlight'),('release-play','Google Play Store'),('release-utils','Release utilities')]
+_release_previous=dispatch
+def dispatch(cmd,flags):
+    if cmd in ('release','release-apple','release-play','release-utils') and not flags:
+        items={'release':GROUPS[8][2],'release-apple':RELEASE_APPLE,'release-play':RELEASE_PLAY,'release-utils':RELEASE_UTIL}[cmd]
+        return menu(cmd.upper().replace('-',' '),items,32)
+    if cmd=='release-version' or (cmd=='release' and flags): return release(flags)
+    if cmd=='archive': return archive_build(flags)
+    if cmd=='export-archive': return export_archive(flags)
+    if cmd=='testflight': return testflight(flags)
+    if cmd in ('upload-ipa','validate-ipa'): return apple_upload(flags,cmd=='validate-ipa')
+    if cmd=='archives': return archive_manager(flags)
+    if cmd=='organizer': apple_host(); return call(['open','-a','Xcode'])
+    if cmd=='signing': apple_host(); return call(['security','find-identity','-v','-p','codesigning'])
+    if cmd=='play': return play_upload(flags)
+    if cmd in ('play-internal','play-closed','play-production'): return play_upload([cmd[5:]]+flags)
+    if cmd in ('help','--help','-h'):
+        rc=_release_previous(cmd,flags)
+        print('Apple: archive, ipa, testflight [--upload-only [IPA]], upload-ipa [IPA], validate-ipa [IPA], export-archive [ARCHIVE PLIST], archives, organizer, signing')
+        print('Google Play: play internal|closed|production [AAB] (draft only)'); return rc
+    return _release_previous(cmd,flags)
+
+# Store account profiles: references only, never copy secret material.
+import contextlib, stat, uuid
+
+def account_db():
+    if os.name=='nt': return {'apple':{},'play':{},'bindings':{}}
+    root=HOME/'.config/flutter-turbo'; root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    path=root/'accounts.json'
+    if path.is_symlink(): raise RuntimeError('Refusing symlink account configuration.')
+    if not path.exists(): return {'apple':{},'play':{},'bindings':{}}
+    if path.stat().st_mode & 0o077: raise RuntimeError('Protect account configuration: chmod 600 '+str(path))
+    return json.loads(path.read_text())
+
+def save_accounts(data):
+    root=HOME/'.config/flutter-turbo'; root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    fd,name=tempfile.mkstemp(dir=root,prefix='.accounts-')
+    try:
+        with os.fdopen(fd,'w') as f: json.dump(data,f,indent=2)
+        os.replace(name,root/'accounts.json')
+    finally:
+        if os.path.exists(name): os.unlink(name)
+
+def key_file(path):
+    p=P(path).expanduser().resolve()
+    if not p.is_file(): raise RuntimeError('Key file missing.')
+    if p.stat().st_mode & 0o077: raise RuntimeError('Restrict key permissions first: chmod 600 '+str(p))
+    # Prevent credentials inside Git working trees.
+    if any((parent/'.git').exists() for parent in p.parents): raise RuntimeError('Move key outside Git repositories first.')
+    return p
+
+def account_add(store):
+    if os.name=='nt': raise RuntimeError('Saved accounts are not supported on Windows yet.')
+    data=account_db(); name=input('  Account alias: ').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_.-]{1,60}',name): raise RuntimeError('Use a short alias with letters, digits, dots or hyphens.')
+    if name in data[store]: raise RuntimeError('Alias exists; remove it first.')
+    if store=='apple':
+        team=input('  Signing Team ID: ').strip(); key=input('  API Key ID: ').strip(); issuer=str(uuid.UUID(input('  Issuer ID: ').strip()))
+        if not re.fullmatch('[A-Z0-9]{10}',team) or not re.fullmatch('[A-Z0-9]{10}',key): raise RuntimeError('Invalid Team ID or Key ID.')
+        path=key_file(HOME/'.appstoreconnect/private_keys'/('AuthKey_'+key+'.p8'))
+        profile={'team':team,'key':key,'issuer':issuer,'path':str(path)}
+    else:
+        path=key_file(input('  Service account JSON path: ').strip()); obj=json.loads(path.read_text())
+        if obj.get('type')!='service_account' or not obj.get('private_key') or not obj.get('client_email'): raise RuntimeError('Not a service account key.')
+        profile={'path':str(path),'email':obj['client_email']}
+    data[store][name]=profile; save_accounts(data); say('  Profile saved locally.',32); return 0
+
+def account_choose(store,data):
+    names=sorted(data[store]); bound=data['bindings'].get(str(P.cwd().resolve()),{}).get(store)
+    if not names: say('  No saved accounts. Add one first.',33); return None
+    for i,name in enumerate(names,1): say(f'  [{i:02}] {name}'+('  * Project account' if name==bound else ''),32 if name==bound else 36)
+    ans=input('  Account (0 cancel): ').strip()
+    if ans in ('','0'): return None
+    if not ans.isdigit() or not 1<=int(ans)<=len(names): raise RuntimeError('Invalid account selection.')
+    return names[int(ans)-1]
+
+def account_action(store,action):
+    if os.name=='nt': raise RuntimeError('Saved store accounts require verified Windows ACL support; use Google Play with PLAY_JSON_KEY instead.')
+    if action=='login': return account_add(store)
+    data=account_db(); path=str(P.cwd().resolve()); bound=data['bindings'].get(path,{}).get(store)
+    if action=='status':
+        for name in sorted(data[store]): say('  '+name+(' [project account]' if name==bound else ''),32 if name==bound else 36)
+        say('  Local profile status only; use test for remote validation.',33); return 0
+    if action=='logout':
+        data['bindings'].get(path,{}).pop(store,None); save_accounts(data); return 0
+    name=account_choose(store,data)
+    if name is None: return 0
+    profile=data[store][name]
+    if action=='switch':
+        project(); data['bindings'].setdefault(path,{})[store]=name; save_accounts(data); say('  Project account: '+name,32); return 0
+    if action=='remove':
+        if input('  Type REMOVE '+name+': ').strip()!='REMOVE '+name: return 0
+        del data[store][name]
+        for b in data['bindings'].values():
+            if b.get(store)==name: b.pop(store)
+        save_accounts(data); return 0
+    if action=='test':
+        key_file(profile['path'])
+        if store=='play': return quiet(['fastlane','run','validate_play_store_json_key','json_key:'+profile['path']],'Validating Google Play key')
+        with account_environment(store,profile): return apple_upload_original([],True)
+    raise RuntimeError('Unknown account action.')
+
+@contextlib.contextmanager
+def account_environment(store,profile):
+    key_file(profile['path'])
+    env={'ASC_KEY_ID':profile['key'],'ASC_ISSUER_ID':profile['issuer']} if store=='apple' else {'PLAY_JSON_KEY':profile['path']}
+    old={k:os.environ.get(k) for k in env}
+    try:
+        os.environ.update(env); yield
+    finally:
+        for k,v in old.items():
+            if v is None: os.environ.pop(k,None)
+            else: os.environ[k]=v
+
+def upload_with_account(store,fn,flags,*args):
+    data=account_db(); profiles=data[store]
+    if not profiles: return fn(flags,*args)
+    name=data['bindings'].get(str(P.cwd().resolve()),{}).get(store)
+    if name not in profiles: name=account_choose(store,data)
+    if name is None: return 0
+    profile=profiles[name]; say('  Upload account: '+name,32)
+    if store=='apple': say('  Expected signing team: '+profile['team']+' (verify in Xcode; account switching does not change signing).',33)
+    if input('  Use this account? [y/N] ').strip().lower()!='y': return 0
+    with account_environment(store,profile): return fn(flags,*args)
+
+apple_upload_original=apple_upload
+play_upload_original=play_upload
+def apple_upload(flags,validate=False): return upload_with_account('apple',apple_upload_original,flags,validate)
+def play_upload(flags): return upload_with_account('play',play_upload_original,flags)
+
+ACCOUNT_ACTIONS=[('login','Add account'),('status','List accounts / project binding'),('switch','Bind / switch project account'),('test','Test credentials (Apple: validate existing IPA)'),('logout','Unbind project account'),('remove','Remove local profile')]
+GROUPS[8][2].append(('accounts','Store Accounts & Authentication'))
+_account_previous=dispatch
+def dispatch(cmd,flags):
+    if cmd=='accounts': return menu('STORE ACCOUNTS',[('accounts-apple','Apple Developer Accounts'),('accounts-play','Google Play Accounts')],36)
+    if cmd in ('accounts-apple','accounts-play'):
+        store=cmd.split('-')[1]; return menu(store.upper()+' ACCOUNTS',[(store+'-account-'+a,b) for a,b in ACCOUNT_ACTIONS],36)
+    if '-account-' in cmd:
+        store,action=cmd.split('-account-',1); return account_action(store,action)
+    if cmd in ('apple','play') and flags and flags[0] in ('login','status','switch','test','logout','remove','accounts'):
+        return account_action(cmd,'status' if flags[0]=='accounts' else flags[0])
+    return _account_previous(cmd,flags)
+
+
+_universal_dispatch=dispatch
+def dispatch(cmd,flags):
+    if sys.platform!='darwin' and cmd in ('ipa','archive','testflight','upload-ipa','export-archive','validate-ipa','archives','organizer','signing','xcode','ios-runtime','release-apple'):
+        raise RuntimeError('Apple build and release tools require macOS / Xcode.')
+    if cmd=='project-search-all': return search_projects(['--all'])
+    if cmd=='winget':
+        if os.name!='nt': raise RuntimeError('Winget requires Windows.')
+        return call(['winget','upgrade'])
+    if cmd=='winget-upgrade':
+        if os.name!='nt': raise RuntimeError('Winget requires Windows.')
+        package=flags[0] if flags else input('Exact Winget package ID: ').strip()
+        if not re.fullmatch(r'[A-Za-z0-9_.-]+',package): raise RuntimeError('Invalid package ID')
+        return confirm_run(['winget','upgrade','--id',package,'--exact'],'Winget upgrade',True)
+    return _universal_dispatch(cmd,flags)
+if sys.platform!='darwin':
+    for _,_,items in GROUPS: items[:]=[(cmd,label) for cmd,label in items if cmd not in ('ipa','release-apple','xcode','ios-runtime','brew-update','brew-upgrade')]
+GROUPS[7][2].append(('project-search-all','Search available drives / user storage'))
+if os.name=='nt': GROUPS[3][2].extend([('winget','List Winget updates'),('winget-upgrade','Upgrade selected Winget package')])
+
+# Global integrations: official CLI adapters; no credentials stored by Turbo.
+import hashlib, zipfile, shlex
+
+def external(tool, args, mutate=False, local=False):
+    if not shutil.which(tool): raise RuntimeError(tool+' not installed; see Cloud Tools setup in README.')
+    if local: project()
+    command=[tool]+args
+    if mutate:
+        return confirm_run(command,tool+' operation',True)
+    return call(command)
+
+def ask_value(label,pattern=r'[A-Za-z0-9_.@/-]+'):
+    value=input(label+': ').strip()
+    if not re.fullmatch(pattern,value) or value.startswith('-'): raise RuntimeError('Invalid value')
+    return value
+
+def firebase_action(action):
+    if action=='login': return external('firebase',['login:add'])
+    if action=='accounts': return external('firebase',['login:list'])
+    if action=='switch': return external('firebase',['login:use',ask_value('Google email')])
+    if action=='projects': return external('firebase',['projects:list'])
+    if action=='configure':
+        project(); pid=ask_value('Firebase project ID',r'[a-z0-9-]+')
+        return external('flutterfire',['configure','--project='+pid],True)
+    if action=='sha':
+        project(); wrapper=P('android')/('gradlew.bat' if os.name=='nt' else 'gradlew')
+        if not wrapper.is_file(): raise RuntimeError('Gradle wrapper missing')
+        return call([str(wrapper.resolve()),'signingReport'],cwd=str(wrapper.parent.resolve()))
+    if action=='hosting':
+        project(); return external('firebase',['deploy','--only','hosting','--project',ask_value('Firebase project ID',r'[a-z0-9-]+')],True)
+    if action=='distribute':
+        project(); apk=P(input('APK path: ').strip()).expanduser().resolve()
+        if not apk.is_file() or apk.suffix.lower()!='.apk': raise RuntimeError('APK not found')
+        return external('firebase',['appdistribution:distribute',str(apk),'--app',ask_value('Firebase App ID',r'[A-Za-z0-9:_-]+')],True)
+    if action=='emulators': return external('firebase',['emulators:start'],True,True)
+    if action=='console': webbrowser.open('https://console.firebase.google.com/'); return 0
+    raise RuntimeError('Unknown Firebase command')
+
+def supabase_action(action):
+    if action=='login': return external('supabase',['login'])
+    if action=='logout': return external('supabase',['logout'],True)
+    if action=='projects': return external('supabase',['projects','list'])
+    if action=='link': return external('supabase',['link','--project-ref',ask_value('Project reference',r'[a-z0-9]+')],True,True)
+    if action=='preview': return external('supabase',['db','push','--dry-run','--remote'],False,True)
+    if action=='push':
+        project(); rc=external('supabase',['db','push','--dry-run','--remote'])
+        if rc: return rc
+        return external('supabase',['db','push','--remote'],True)
+    if action=='migration': return external('supabase',['migration','new',ask_value('Migration name',r'[A-Za-z0-9_-]+')],True,True)
+    if action=='history': return external('supabase',['migration','list'],False,True)
+    if action=='pull': return external('supabase',['db','pull','--remote'],True,True)
+    if action=='backup':
+        project(); dest=P(input('New schema backup path (.sql): ').strip()).expanduser().resolve()
+        if dest.exists() or dest.suffix!='.sql': raise RuntimeError('Choose a new .sql file')
+        return external('supabase',['db','dump','--remote','-f',str(dest)],True)
+    if action=='functions': return external('supabase',['functions','list'],False,True)
+    if action=='deploy-function': return external('supabase',['functions','deploy',ask_value('Function name',r'[A-Za-z0-9_-]+')],True,True)
+    if action=='local': return external('supabase',['start'],True,True)
+    if action=='status': return external('supabase',['status'],False,True)
+    if action=='console': webbrowser.open('https://supabase.com/dashboard'); return 0
+    raise RuntimeError('Unknown Supabase command')
+
+def cloud_tools():
+    for tool in ('firebase','flutterfire','supabase','node','npm','docker','gh','git','fvm','fastlane','ssh','scrcpy','vercel','netlify'):
+        say(f'  {tool:15} '+('FOUND' if shutil.which(tool) else 'NOT FOUND'),32 if shutil.which(tool) else 33)
+    print('Install using official instructions in README. Firebase: npm install -g firebase-tools; FlutterFire: dart pub global activate flutterfire_cli.')
+    return 0
+
+def backend_check():
+    project()
+    for p in ('firebase.json','.firebaserc','lib/firebase_options.dart','android/app/google-services.json','ios/Runner/GoogleService-Info.plist','supabase/config.toml','supabase/migrations'):
+        say(('  FOUND   ' if P(p).exists() else '  MISSING ')+p,32 if P(p).exists() else 33)
+    print('File presence only; does not establish remote connectivity or security.')
+    return cloud_tools()
+
+def git_action(action):
+    if action=='login': return external('gh',['auth','login'])
+    if action=='accounts': return external('gh',['auth','status'])
+    if action=='switch': return external('gh',['auth','switch'])
+    if action=='status': return external('git',['status','--short','--branch'])
+    if action=='diff': return external('git',['diff','--stat'])
+    if action=='branches': return external('git',['branch','-a'])
+    if action=='push': return external('git',['push'],True)
+    if action=='runs': return external('gh',['run','list'])
+    if action=='watch': return external('gh',['run','watch',ask_value('Run ID',r'[0-9]+')])
+    if action=='download': return external('gh',['run','download',ask_value('Run ID',r'[0-9]+')],True)
+    if action=='workflow': return external('gh',['workflow','run',ask_value('Workflow file')],True)
+    if action=='release': return external('gh',['release','list'])
+    raise RuntimeError('Unknown Git command')
+
+def security_scan():
+    project(); patterns=[('Private key',re.compile(r'-----BEGIN (?:[A-Z ]+ )?PRIVATE KEY-----')),('Supabase secret',re.compile(r'sb_secret_[A-Za-z0-9_-]{12,}')),('GitHub token',re.compile(r'(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})')),('Google service key',re.compile(r'"private_key"\s*:'))]
+    files=capture(['git','ls-files','-z']).split('\0'); hits=0
+    for name in files:
+        if not name: continue
+        p=P(name)
+        if p.is_symlink() or not p.is_file() or p.stat().st_size>2_000_000: continue
+        if p.name=='.env' or p.suffix in ('.p8','.jks','.keystore','.p12'):
+            say('  Sensitive tracked file: '+name,33); hits+=1
+        if p.suffix.lower() in ('.png','.jpg','.zip','.apk','.aab'): continue
+        for i,line in enumerate(p.read_text(encoding='utf-8',errors='replace').splitlines(),1):
+            for label,pat in patterns:
+                if pat.search(line): say(f'  {name}:{i} — {label}',33); hits+=1
+    print(f'{hits} potential findings. Heuristic scan of tracked files only; values hidden, no guarantee of safety.')
+    return 1 if hits else 0
+
+def artifact_report(flags):
+    p=P(flags[0] if flags else input('APK/AAB/IPA path: ').strip()).expanduser()
+    if not p.is_file() or not zipfile.is_zipfile(p): raise RuntimeError('Choose a valid APK/AAB/IPA ZIP artifact')
+    groups={}
+    with zipfile.ZipFile(p) as z:
+        for f in z.infolist():
+            group=f.filename.split('/')[0]; groups[group]=groups.get(group,0)+f.compress_size
+    print(f'Artifact: {p.name} — {p.stat().st_size/1048576:.2f} MiB on disk')
+    for name,n in sorted(groups.items(),key=lambda x:-x[1])[:20]: print(f'  {name:35} {n/1048576:8.2f} MiB compressed')
+    return 0
+
+def device_lab(action):
+    adb=adb_path()
+    if not adb: raise RuntimeError('ADB not found')
+    d=choose()
+    if not d: return 0
+    if not d.get('targetPlatform','').startswith('android'): raise RuntimeError('Android device required')
+    prefix=[adb,'-s',d['id']]
+    if action=='logs': return call(prefix+['logcat','*:E'])
+    if action=='battery': return call(prefix+['shell','dumpsys','battery'])
+    if action=='apps': return call(prefix+['shell','pm','list','packages','-3'])
+    if action=='mirror': return external('scrcpy',['-s',d['id']])
+    if action=='screenshot':
+        dest=P(input('New PNG path: ').strip()).expanduser();
+        if dest.suffix.lower()!='.png' or dest.exists(): raise RuntimeError('Choose a new PNG path')
+        data=sp.check_output(native_args(prefix+['exec-out','screencap','-p']))
+        if not data.startswith(b'\x89PNG'): raise RuntimeError('Invalid screenshot')
+        with dest.open('xb') as f: f.write(data)
+        return 0
+    raise RuntimeError('Unknown device command')
+
+GLOBAL_MENUS={
+ 'backend':('BACKEND & CLOUD',[('firebase','Firebase'),('supabase','Supabase'),('backend-check','Local configuration check'),('cloud-tools','CLI inventory')]),
+ 'firebase':('FIREBASE',[(f'firebase-{x}',y) for x,y in [('login','Add Google account'),('accounts','List accounts'),('switch','Switch account'),('projects','List projects'),('configure','FlutterFire configure'),('sha','Local signing fingerprints'),('hosting','Deploy hosting'),('distribute','Distribute APK'),('emulators','Start emulators'),('console','Open console')]]),
+ 'supabase':('SUPABASE',[(f'supabase-{x}',y) for x,y in [('login','Login'),('logout','Logout'),('projects','List projects'),('link','Link project'),('preview','Preview migrations'),('push','Apply migrations'),('migration','Create migration'),('history','Migration history'),('pull','Pull schema'),('backup','Dump linked schema'),('functions','List functions'),('deploy-function','Deploy function'),('local','Start local stack'),('status','Local status'),('console','Open dashboard')]]),
+ 'git-center':('GIT & CI/CD',[(f'git-{x}',y) for x,y in [('login','GitHub login'),('accounts','Account status'),('switch','Switch account'),('status','Git status'),('diff','Diff summary'),('branches','Branches'),('push','Push commits'),('runs','Workflow runs'),('watch','Watch run'),('download','Download artifacts'),('workflow','Dispatch workflow'),('release','List releases')]]),
+ 'security':('SECURITY & PRIVACY',[('security-scan','Scan tracked files for potential secrets')]),
+ 'device-lab':('DEVICE LAB',[(f'lab-{x}',y) for x,y in [('logs','Error logcat'),('battery','Battery information'),('apps','Installed third-party apps'),('mirror','Screen mirroring (scrcpy)'),('screenshot','Save screenshot')]]),
+ 'remote':('REMOTE BUILD',[('git-runs','GitHub workflow runs'),('git-workflow','Dispatch existing workflow'),('git-download','Download artifacts')])}
+GROUPS[1][2].append(('device-lab','Device Lab'))
+GROUPS[5][2].append(('artifact-size','Analyze APK / AAB / IPA size'))
+GROUPS.insert(-1,('Backend & Cloud Services',32,GLOBAL_MENUS['backend'][1]))
+GROUPS.insert(-1,('Git & CI/CD Center',33,GLOBAL_MENUS['git-center'][1]))
+GROUPS.insert(-1,('Remote Build Center (GitHub Actions)',36,GLOBAL_MENUS['remote'][1]))
+GROUPS.insert(-1,('Security & Privacy',35,GLOBAL_MENUS['security'][1]))
+_global_previous=dispatch
+def dispatch(cmd,flags):
+    if cmd in GLOBAL_MENUS:
+        if flags and cmd in ('firebase','supabase','git-center','device-lab'):
+            return dispatch(('git' if cmd=='git-center' else 'lab' if cmd=='device-lab' else cmd)+'-'+flags[0],flags[1:])
+        title,items=GLOBAL_MENUS[cmd]; return menu(title,items,36)
+    if cmd.startswith('firebase-'): return firebase_action(cmd[9:])
+    if cmd.startswith('supabase-'): return supabase_action(cmd[9:])
+    if cmd.startswith('git-'): return git_action(cmd[4:])
+    if cmd.startswith('lab-'): return device_lab(cmd[4:])
+    if cmd=='backend-check': return backend_check()
+    if cmd=='cloud-tools': return cloud_tools()
+    if cmd=='security-scan': return security_scan()
+    if cmd=='artifact-size': return artifact_report(flags)
+    return _global_previous(cmd,flags)
+
+# Project-local preferences stored outside the repository.
+def profile_action(flags):
+    project(); path=str(P.cwd().resolve())
+    with db() as conn:
+        conn.execute('CREATE TABLE IF NOT EXISTS profiles (project TEXT PRIMARY KEY, flags TEXT NOT NULL)')
+        row=conn.execute('SELECT flags FROM profiles WHERE project=?',(path,)).fetchone()
+        if not flags or flags[0]=='show': print('Build profile:', row[0] if row else 'not configured'); return 0
+        if flags[0]=='clear': conn.execute('DELETE FROM profiles WHERE project=?',(path,)); return 0
+        if flags[0]=='set':
+            args=flags[1:] or shlex.split(input('Build flags (e.g. --flavor=production --no-pub): '))
+            if not all(re.fullmatch(r'--(?:flavor|target|build-name|build-number)=[A-Za-z0-9_./-]+|--no-pub|--obfuscate',a) for a in args): raise RuntimeError('Unsupported profile flag; pass custom flags to build directly.')
+            conn.execute('INSERT OR REPLACE INTO profiles VALUES (?,?)',(path,json.dumps(args))); print('Profile saved.'); return 0
+        if flags[0]=='build':
+            target=flags[1] if len(flags)>1 else ask_value('Target',r'apk|aab|ipa|web|desktop')
+            if target not in ('apk','aab','ipa','web','desktop'): raise RuntimeError('Invalid target')
+            return dispatch(target,(json.loads(row[0]) if row else [])+flags[2:])
+    raise RuntimeError('Use profile show|set|clear|build TARGET')
+
+def error_help():
+    msg=input('Paste error summary (no credentials): ').lower()
+    rules=[('ndk','Check android.ndkVersion against installed SDK packages; install the exact required NDK.'),('unsupported class file','Check the Gradle / Java compatibility matrix; compare flutter doctor -v and gradle wrapper version.'),('provision','Open Xcode signing settings and check team, bundle ID and provisioning profile.'),('cocoapods','Check pod --version and run pod install in ios after reviewing Podfile.'),('update_incompatible','Android signing conflict; uninstall only after backing up app data and confirming package ID.'),('no space','Run Storage Dashboard; remove selected outputs before retrying.'),('version solving','Run flutter pub outdated and review conflicting dependency constraints.')]
+    matches=[v for k,v in rules if k in msg]
+    for text in matches: print('  '+text)
+    if not matches: print('No known rule matched. Run flutter doctor -v and inspect the full error.')
+    return 0
+
+def quick_search(flags):
+    q=' '.join(flags).lower() if flags else input('Search commands: ').strip().lower()
+    items=list(dict.fromkeys([(cmd,label) for _,_,group in GROUPS for cmd,label in group]+[item for _,group in GLOBAL_MENUS.values() for item in group]))
+    matches=[(cmd,label) for cmd,label in items if q in (cmd+' '+label).lower()]
+    for i,(cmd,label) in enumerate(matches,1): print(f'  [{i:02}] {label} ({cmd})')
+    if not matches: print('No matches'); return 0
+    if not sys.stdin.isatty(): return 0
+    value=input('Select command (0 cancel): ').strip()
+    if value in ('','0'): return 0
+    if not value.isdigit() or not 1<=int(value)<=len(matches): raise RuntimeError('Invalid selection')
+    return dispatch(matches[int(value)-1][0],[])
+
+def checksum(flags):
+    if len(flags)!=2: raise RuntimeError('Usage: flutter-turbo verify FILE SHA256 (obtain hash from trusted release source)')
+    path=P(flags[0]); expected=flags[1].lower()
+    if not re.fullmatch('[a-f0-9]{64}',expected): raise RuntimeError('Invalid SHA256')
+    h=hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda:f.read(1048576),b''): h.update(block)
+    ok=h.hexdigest()==expected; say('SHA256 matches' if ok else 'SHA256 mismatch',32 if ok else 31); return 0 if ok else 1
+
+def workspace_report():
+    with db() as conn: rows=conn.execute('SELECT path FROM projects ORDER BY path').fetchall()
+    for (path,) in rows:
+        p=P(path); valid=is_flutter_project(p)
+        version='unknown'
+        if valid:
+            m=re.search(r'^version:\s*([^\n#]+)',(p/'pubspec.yaml').read_text(encoding='utf-8',errors='replace'),re.M)
+            if m: version=m.group(1).strip()
+        platforms=', '.join(x for x in ('android','ios','web','windows','macos','linux') if (p/x).is_dir())
+        say(f'  {p.name} | {version} | {platforms} | '+('READY' if valid else 'MISSING / INVALID'),32 if valid else 33)
+        print('    '+path)
+    return 0
+
+GROUPS[7][2].append(('workspace-report','Project dashboard'))
+GROUPS[5][2].append(('profile','Project build profile'))
+GROUPS[6][2].append(('error-help','Rule-based error suggestions'))
+
+GROUPS[-1][2].append(('search','Quick command search'))
+_global_more_previous=dispatch
+def dispatch(cmd,flags):
+    if cmd=='profile': return profile_action(flags)
+    if cmd=='workspace-report': return workspace_report()
+    if cmd=='error-help': return error_help()
+    if cmd=='search': return quick_search(flags)
+    if cmd=='verify': return checksum(flags)
+    if cmd=='fvm': return external('fvm',['list'])
+    return _global_more_previous(cmd,flags)
+
+
+def cli_entry():
+    try: return main()
+    except (KeyboardInterrupt, EOFError): print('\nCancelled.'); return 130
+    except (RuntimeError,sp.CalledProcessError,ValueError,OSError) as e: say(str(e),31); return 1
+
+# Optional integrations: no background network requests or implicit deployment.
+import urllib.request, urllib.parse, importlib.util, getpass
+
+def settings_path(): return HOME/'.config'/'flutter-turbo'/'studio.json'
+def studio_settings():
+    p=settings_path(); return json.loads(p.read_text(encoding='utf-8')) if p.exists() else {}
+def studio_save(d):
+    p=settings_path(); p.parent.mkdir(parents=True,exist_ok=True); fd,tmp=tempfile.mkstemp(dir=p.parent)
+    try:
+        with os.fdopen(fd,'w',encoding='utf-8') as f: json.dump(d,f,indent=2)
+        os.replace(tmp,p)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+def studio_preferences(flags):
+    d=studio_settings()
+    if not flags: print(json.dumps(d,indent=2)); return 0
+    if len(flags)!=2 or flags[0] not in ('language','theme'): raise RuntimeError('preferences language en|ar; preferences theme neon|classic|plain')
+    if flags[1] not in {'language':('en','ar'),'theme':('neon','classic','plain')}[flags[0]]: raise RuntimeError('Invalid preference')
+    d[flags[0]]=flags[1]; studio_save(d); return 0
+
+def studio_update(flags):
+    # Explicit hash from a trusted release; never execute an unverified download.
+    if len(flags)!=2: raise RuntimeError('Usage: self-update RELEASE_TAG SHA256 (trusted GitHub release asset flutter-turbo)')
+    tag,digest=flags
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:[-.][A-Za-z0-9.-]+)?',tag) or not re.fullmatch(r'[a-fA-F0-9]{64}',digest): raise RuntimeError('Invalid release tag or SHA256')
+    target=P(__file__).resolve()
+    if target.name not in ('flutter-turbo','flutter-turbo.py'): raise RuntimeError('For pipx installations use pipx upgrade or reinstall from a verified wheel.')
+    url='https://github.com/ahmed-alsarem/flutter-turbo/releases/download/'+tag+'/flutter-turbo'
+    print('Replace:',target,'\nSource:',url)
+    if input('Type UPDATE to continue: ')!='UPDATE': return 0
+    with urllib.request.urlopen(url,timeout=30) as r: data=r.read(2_000_001)
+    if len(data)>2_000_000 or hashlib.sha256(data).hexdigest()!=digest.lower(): raise RuntimeError('Download hash mismatch or size limit exceeded')
+    compile(data,str(target),'exec')
+    backup=target.with_name(target.name+'.previous'); shutil.copy2(target,backup)
+    fd,tmp=tempfile.mkstemp(dir=target.parent)
+    try:
+        with os.fdopen(fd,'wb') as f: f.write(data)
+        os.chmod(tmp,target.stat().st_mode & 0o777); os.replace(tmp,target)
+    finally:
+        if os.path.exists(tmp): os.unlink(tmp)
+    print('Updated. Backup:',backup); return 0
+
+def studio_rollback():
+    target=P(__file__).resolve(); backup=target.with_name(target.name+'.previous')
+    if not backup.is_file(): raise RuntimeError('No local previous CLI backup')
+    compile(backup.read_bytes(),str(backup),'exec')
+    if input('Type ROLLBACK to restore previous CLI: ')!='ROLLBACK': return 0
+    os.replace(backup,target); return 0
+
+def studio_ssh(flags):
+    if len(flags)!=3: raise RuntimeError('Usage: ssh-build user@host /remote/flutter/project apk|aab|web|ipa')
+    login,path,kind=flags
+    if not re.fullmatch(r'[A-Za-z0-9_.-]+@[A-Za-z0-9.-]+',login) or not re.fullmatch(r'/[A-Za-z0-9_./-]+',path) or kind not in ('apk','aab','web','ipa'): raise RuntimeError('Invalid SSH target, absolute POSIX path, or build type')
+    # Remote repository and Flutter Turbo must already exist; no local code or credentials copied.
+    return confirm_run(['ssh','-o','StrictHostKeyChecking=yes',login,'cd '+shlex.quote(path)+' && flutter-turbo '+kind+(' --no-install' if kind=='apk' else '')],'Remote build',True)
+
+def studio_hosting(provider):
+    project(); root=P('build/web').resolve()
+    if not (root/'index.html').is_file(): raise RuntimeError('Build web first')
+    if provider=='netlify': return external('netlify',['deploy','--dir',str(root)],True)
+    # Vercel static upload from build/web; preview deployment only.
+    return external('vercel',['deploy',str(root)],True)
+
+def studio_supabase(flags):
+    if len(flags)!=2 or flags[0] not in ('login','projects','link','preview','push') or not re.fullmatch(r'[A-Za-z0-9_-]+',flags[1]): raise RuntimeError('Usage: supabase-profile login|projects|link|preview|push PROFILE')
+    action,profile=flags; base=['--profile',profile]
+    if action=='login': return external('supabase',base+['login'])
+    if action=='projects': return external('supabase',base+['projects','list'])
+    project()
+    if action=='link': return external('supabase',base+['link','--project-ref',ask_value('Project reference',r'[a-z0-9]+')],True)
+    rc=external('supabase',base+['db','push','--dry-run','--remote'])
+    if rc or action=='preview': return rc
+    return external('supabase',base+['db','push','--remote'],True)
+
+def studio_plugin(flags):
+    # Explicitly invoked local executable; no auto-load or arbitrary import.
+    if not flags: raise RuntimeError('Usage: plugin /absolute/path/to/trusted/executable [args]')
+    p=P(flags[0]).expanduser()
+    if not p.is_absolute() or not p.is_file(): raise RuntimeError('Explicit absolute executable path required')
+    return confirm_run([str(p)]+flags[1:],'Local plugin (runs with your privileges)',True)
+
+def studio_ai():
+    # Optional local Ollama only. Explicitly supplied text, never read project files.
+    msg=input('Paste a sanitized error summary (no secrets): ').strip()
+    if not msg: return 0
+    model=ask_value('Installed Ollama model',r'[A-Za-z0-9_.:/-]+')
+    if input('Send this text to local Ollama? [y/N] ').lower()!='y': return 0
+    req=urllib.request.Request('http://127.0.0.1:11434/api/generate',data=json.dumps({'model':model,'prompt':'Explain this Flutter build error and suggest safe manual fixes. Do not execute commands. Error: '+msg,'stream':False}).encode(),headers={'Content-Type':'application/json'})
+    with urllib.request.urlopen(req,timeout=180) as r: print(json.load(r).get('response',''))
+    return 0
+
+def studio_gradle(flags):
+    project(); wrapper=P('android')/('gradlew.bat' if os.name=='nt' else 'gradlew')
+    if not wrapper.is_file(): raise RuntimeError('Android Gradle wrapper missing')
+    mode=flags[0] if flags else input('Mode (fast|low-memory|offline): ').strip()
+    opts={'fast':['--build-cache','--parallel'],'low-memory':['--max-workers=2','--no-parallel','--build-cache'],'offline':['--offline','--build-cache']}
+    if mode not in opts: raise RuntimeError('Unknown mode')
+    return confirm_run([str(wrapper.resolve()),'-p',str(wrapper.parent.resolve()),'assembleRelease']+opts[mode],'Gradle release build')
+
+# Add optional functionality without changing existing command semantics.
+GROUPS[5][2].append(('gradle-mode','Gradle build modes (fast / low-memory / offline)'))
+GROUPS[6][2].append(('ai-help','Local AI error assistant (Ollama)'))
+GLOBAL_MENUS['backend'][1].extend([('vercel','Vercel preview deployment'),('netlify','Netlify draft deployment'),('supabase-profile','Supabase named profile')])
+GLOBAL_MENUS['remote'][1].append(('ssh-build','SSH build on existing remote project'))
+GROUPS[-1][2].extend([('preferences','Language / theme preferences'),('self-update','Verified self-update'),('rollback-cli','Restore previous CLI'),('plugin','Run trusted local plugin')])
+_studio_previous=dispatch
+def dispatch(cmd,flags):
+    actions={'preferences':lambda:studio_preferences(flags),'self-update':lambda:studio_update(flags),'rollback-cli':studio_rollback,'ssh-build':lambda:studio_ssh(flags),'vercel':lambda:studio_hosting('vercel'),'netlify':lambda:studio_hosting('netlify'),'supabase-profile':lambda:studio_supabase(flags),'plugin':lambda:studio_plugin(flags),'ai-help':studio_ai,'gradle-mode':lambda:studio_gradle(flags)}
+    if cmd in actions:
+        if not flags and cmd in ('self-update','ssh-build','supabase-profile','plugin'):
+            flags.extend(shlex.split(input({'self-update':'Release tag and trusted SHA256: ','ssh-build':'user@host /remote/path target: ','supabase-profile':'Action and profile: ','plugin':'Absolute executable path and arguments: '}[cmd])))
+        if cmd=='preferences' and not flags:
+            print(studio_settings()); flags.extend(input('language en|ar or theme neon|classic|plain (Enter to return): ').split());
+        return actions[cmd]()
+    return _studio_previous(cmd,flags)
+
+# Localized main section titles; command output and nested menu labels remain English.
+_STUDIO_AR=['مركز البناء','الأجهزة والتثبيت','أدوات التطوير','إدارة SDK والتحديثات','التخزين والتنظيف','الأداء والتحسين','التشخيص والإصلاح','مساحة المشاريع','إدارة الإصدارات','الخدمات السحابية','Git وCI/CD','البناء البعيد','الأمان والخصوصية','الإعدادات والمعلومات']
+_studio_main=main
+def main():
+    global color
+    d=studio_settings(); theme=d.get('theme','neon')
+    if theme=='plain': color=False
+    elif theme=='classic' and color:
+        for i,(name,tone,items) in enumerate(GROUPS): GROUPS[i]=(name,32,items)
+    if d.get('language')=='ar' and len(GROUPS)==len(_STUDIO_AR):
+        for i,(_,tone,items) in enumerate(GROUPS): GROUPS[i]=(_STUDIO_AR[i],tone,items)
+    return _studio_main()
+
+# Explicit conservative artifact reuse: never bypass normal Flutter builds by default.
+def cache_digest(root, paths):
+    h=hashlib.sha256()
+    for path in sorted(paths,key=lambda p:p.as_posix()):
+        if path.is_symlink() or not path.is_file(): raise RuntimeError('Cache cannot verify input: '+str(path))
+        rel=path.relative_to(root).as_posix().encode(); h.update(len(rel).to_bytes(8,'big')); h.update(rel)
+        h.update(path.stat().st_size.to_bytes(8,'big'))
+        with path.open('rb') as f:
+            for chunk in iter(lambda:f.read(1024*1024),b''): h.update(chunk)
+    return h.hexdigest()
+
+def cache_inputs(root):
+    paths=[]
+    for directory,dirs,files in os.walk(root,followlinks=False):
+        dirs[:]=[d for d in dirs if d not in ('.git','build','.dart_tool','.gradle','Pods','node_modules','.idea','ephemeral')]
+        for d in dirs:
+            if (P(directory)/d).is_symlink(): raise RuntimeError('Linked input directory: cache disabled')
+        paths.extend(P(directory)/f for f in files if f not in ('.DS_Store',))
+    return paths
+
+def cache_target(kind, flags):
+    project(); root=P.cwd().resolve(); lock=root/'pubspec.lock'
+    if kind not in ('web','apk','aab'): raise RuntimeError('Cache target must be web, apk or aab; signed iOS releases always rebuild.')
+    if flags not in ([],['--reuse']): raise RuntimeError('Usage: cache TARGET [--reuse] (standard release only)')
+    if not lock.is_file(): raise RuntimeError('Run pub-get first; pubspec.lock required')
+    if re.search(r'^\s*source:\s*path\s*$',lock.read_text(encoding='utf-8'),re.M): raise RuntimeError('Local path dependency: use normal build')
+    out=root/({'web':'build/web','apk':'build/app/outputs/flutter-apk','aab':'build/app/outputs/bundle/release'}[kind])
+    state=HOME/'.config/flutter-turbo/artifact-cache'; state.mkdir(parents=True,exist_ok=True)
+    index=state/(hashlib.sha256((str(root)+'|'+kind).encode()).hexdigest()+'.json')
+    def fingerprint():
+        tools=[capture(['flutter','--version','--machine']),str(shutil.which('flutter')),host.platform()]
+        if kind!='web':
+            tools.extend([str(shutil.which('java')),str(android_root())])
+        return hashlib.sha256(json.dumps([cache_digest(root,cache_inputs(root)),tools,sorted(os.environ.items())],sort_keys=True).encode()).hexdigest()
+    def output():
+        required={'web':'index.html','apk':'app-release.apk','aab':'app-release.aab'}[kind]
+        if not (out/required).is_file(): raise RuntimeError('Missing expected standard artifact: '+required)
+        paths=[]
+        for directory,dirs,files in os.walk(out,followlinks=False):
+            if any((P(directory)/d).is_symlink() for d in dirs): raise RuntimeError('Linked artifact directory')
+            paths.extend(P(directory)/f for f in files)
+        return cache_digest(out,paths)
+    before=fingerprint()
+    if flags and index.is_file():
+        try: valid=json.loads(index.read_text())=={'input':before,'output':output()}
+        except (OSError,ValueError,RuntimeError): valid=False
+        if valid:
+            say('Local artifact reused; external SDK, dependency and signing changes may not be tracked.',33)
+            return post_build(kind,[],False) if kind=='apk' else 0
+    # Failed or interrupted rebuild must never preserve a previously valid record.
+    index.unlink(missing_ok=True)
+    rc=run_build(kind,[])
+    if not rc:
+        after=fingerprint()
+        if before==after:
+            data=json.dumps({'input':after,'output':output()}); fd,tmp=tempfile.mkstemp(dir=state)
+            try:
+                with os.fdopen(fd,'w') as f: f.write(data)
+                os.replace(tmp,index)
+            finally:
+                if os.path.exists(tmp): os.unlink(tmp)
+        else: say('Inputs changed during build; not cached. Run again when stable.',33)
+    return rc
+
+def cache_web(flags): return cache_target('web',flags)
+GROUPS[5][2].append(('cache-web','Verified local web artifact reuse (opt-in)'))
+GROUPS[5][2].append(('cache','Experimental artifact reuse: Web / APK / AAB'))
+_complete_dispatch=dispatch
+def dispatch(cmd,flags):
+    if cmd=='cache-web': return cache_web(flags)
+    if cmd=='cache':
+        if not flags: flags=input('Target [web/apk/aab]: ').split()
+        if not flags: return 0
+        return cache_target(flags[0],flags[1:])
+    return _complete_dispatch(cmd,flags)
+
+if __name__=='__main__': sys.exit(cli_entry())

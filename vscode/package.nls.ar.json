@@ -1,0 +1,23 @@
+{
+  "command.menu": "Flutter Turbo: فتح الأدوات",
+  "command.apk": "Flutter Turbo: بناء APK",
+  "command.aab": "Flutter Turbo: بناء AAB",
+  "command.ipa": "Flutter Turbo: بناء IPA",
+  "command.web": "Flutter Turbo: بناء الويب",
+  "command.desktop": "Flutter Turbo: بناء سطح المكتب",
+  "command.devices": "Flutter Turbo: الأجهزة",
+  "command.install": "Flutter Turbo: البناء والتثبيت",
+  "command.clean": "Flutter Turbo: تنظيف Flutter",
+  "command.doctor": "Flutter Turbo: التشخيص",
+  "command.projects": "Flutter Turbo: مساحة المشاريع",
+  "command.discover": "Flutter Turbo: اكتشاف المشاريع",
+  "command.release": "Flutter Turbo: مركز الإصدارات",
+  "command.firebase": "Flutter Turbo: Firebase",
+  "command.supabase": "Flutter Turbo: Supabase",
+  "command.sdk": "Flutter Turbo: إدارة SDK",
+  "command.security": "Flutter Turbo: فحص الأمان",
+  "command.history": "Flutter Turbo: سجل البناء",
+  "command.remote": "Flutter Turbo: البناء البعيد",
+  "command.git": "Flutter Turbo: Git و CI/CD",
+  "command.ai": "Flutter Turbo: مساعد الأخطاء المحلي"
+}

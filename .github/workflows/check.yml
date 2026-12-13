@@ -1,15 +1,49 @@
-name: CLI checks
-on: [push, pull_request]
+name: Cross-platform CLI checks
+on: [push, pull_request, workflow_dispatch]
 jobs:
-  smoke:
-    runs-on: ${{ matrix.os }}
+  test:
     strategy:
+      fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python: ['3.9', '3.12']
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python }}
       - run: python -m py_compile flutter-turbo
-      - run: python tests.py
+      - run: python -m unittest tests test_release test_accounts test_universal test_global test_studio test_cache test_final -v
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          .\install.ps1
+          .\uninstall.ps1
+      - if: runner.os != 'Windows'
+        run: bash install.sh && bash uninstall.sh
+  vscode:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node --check vscode/extension.js
+      - run: npx --yes @vscode/vsce package
+        working-directory: vscode
+      - uses: actions/upload-artifact@v4
+        with:
+          name: flutter-turbo-vsix
+          path: vscode/*.vsix
+  vscode-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: npm install
+        working-directory: vscode
+      - run: xvfb-run -a npm run test:integration
+        working-directory: vscode

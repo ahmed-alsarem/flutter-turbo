@@ -1,0 +1,15 @@
+class FlutterTurbo < Formula
+  desc "Flutter development toolkit"
+  homepage "https://github.com/ahmed-alsarem/flutter-turbo"
+  url "RELEASE_ASSET_URL"
+  version "3.0.0"
+  sha256 "RELEASE_ASSET_SHA256"
+  depends_on "python@3.12"
+  def install
+    bin.install "flutter-turbo"
+    inreplace bin/"flutter-turbo", %r{\A#!/usr/bin/env python3}, "#!#{Formula["python@3.12"].opt_bin}/python3.12"
+  end
+  test do
+    assert_match "3.0.0", shell_output("#{bin}/flutter-turbo --version")
+  end
+end

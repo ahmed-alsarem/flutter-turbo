@@ -1,0 +1,171 @@
+{
+  "name": "flutter-turbo",
+  "displayName": "Flutter Turbo",
+  "publisher": "ahmed-alsarem",
+  "version": "3.0.0",
+  "description": "Flutter Turbo developer toolkit in VS Code",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onView:flutterTurbo.tools",
+    "onCommand:flutterTurbo.menu",
+    "onCommand:flutterTurbo.apk",
+    "onCommand:flutterTurbo.aab",
+    "onCommand:flutterTurbo.ipa",
+    "onCommand:flutterTurbo.web",
+    "onCommand:flutterTurbo.desktop",
+    "onCommand:flutterTurbo.devices",
+    "onCommand:flutterTurbo.install",
+    "onCommand:flutterTurbo.clean",
+    "onCommand:flutterTurbo.doctor",
+    "onCommand:flutterTurbo.projects",
+    "onCommand:flutterTurbo.discover",
+    "onCommand:flutterTurbo.release",
+    "onCommand:flutterTurbo.firebase",
+    "onCommand:flutterTurbo.supabase",
+    "onCommand:flutterTurbo.sdk",
+    "onCommand:flutterTurbo.security",
+    "onCommand:flutterTurbo.history",
+    "onCommand:flutterTurbo.remote",
+    "onCommand:flutterTurbo.git",
+    "onCommand:flutterTurbo.ai"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ahmed-alsarem/flutter-turbo.git"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "commands": [
+      {
+        "command": "flutterTurbo.menu",
+        "title": "%command.menu%"
+      },
+      {
+        "command": "flutterTurbo.apk",
+        "title": "%command.apk%"
+      },
+      {
+        "command": "flutterTurbo.aab",
+        "title": "%command.aab%"
+      },
+      {
+        "command": "flutterTurbo.ipa",
+        "title": "%command.ipa%"
+      },
+      {
+        "command": "flutterTurbo.web",
+        "title": "%command.web%"
+      },
+      {
+        "command": "flutterTurbo.desktop",
+        "title": "%command.desktop%"
+      },
+      {
+        "command": "flutterTurbo.devices",
+        "title": "%command.devices%"
+      },
+      {
+        "command": "flutterTurbo.install",
+        "title": "%command.install%"
+      },
+      {
+        "command": "flutterTurbo.clean",
+        "title": "%command.clean%"
+      },
+      {
+        "command": "flutterTurbo.doctor",
+        "title": "%command.doctor%"
+      },
+      {
+        "command": "flutterTurbo.projects",
+        "title": "%command.projects%"
+      },
+      {
+        "command": "flutterTurbo.discover",
+        "title": "%command.discover%"
+      },
+      {
+        "command": "flutterTurbo.release",
+        "title": "%command.release%"
+      },
+      {
+        "command": "flutterTurbo.firebase",
+        "title": "%command.firebase%"
+      },
+      {
+        "command": "flutterTurbo.supabase",
+        "title": "%command.supabase%"
+      },
+      {
+        "command": "flutterTurbo.sdk",
+        "title": "%command.sdk%"
+      },
+      {
+        "command": "flutterTurbo.security",
+        "title": "%command.security%"
+      },
+      {
+        "command": "flutterTurbo.history",
+        "title": "%command.history%"
+      },
+      {
+        "command": "flutterTurbo.remote",
+        "title": "%command.remote%"
+      },
+      {
+        "command": "flutterTurbo.git",
+        "title": "%command.git%"
+      },
+      {
+        "command": "flutterTurbo.ai",
+        "title": "%command.ai%"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "flutterTurbo",
+          "title": "Flutter Turbo",
+          "icon": "turbo.svg"
+        }
+      ]
+    },
+    "views": {
+      "flutterTurbo": [
+        {
+          "id": "flutterTurbo.tools",
+          "name": "Toolkit"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Flutter Turbo",
+      "properties": {
+        "flutterTurbo.executable": {
+          "type": "string",
+          "default": "flutter-turbo",
+          "description": "Executable name or absolute path to the installed CLI.",
+          "scope": "machine"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "package": "vsce package",
+    "test": "node --check extension.js",
+    "test:integration": "node test/run.js"
+  },
+  "devDependencies": {
+    "@vscode/test-electron": "^2.5.2"
+  }
+}

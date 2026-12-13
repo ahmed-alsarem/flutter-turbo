@@ -1,0 +1,23 @@
+{
+  "command.menu": "Flutter Turbo: Open Toolkit",
+  "command.apk": "Flutter Turbo: Build Android APK",
+  "command.aab": "Flutter Turbo: Build Google Play AAB",
+  "command.ipa": "Flutter Turbo: Build iOS IPA",
+  "command.web": "Flutter Turbo: Build Web",
+  "command.desktop": "Flutter Turbo: Build Desktop",
+  "command.devices": "Flutter Turbo: Devices",
+  "command.install": "Flutter Turbo: Build and Install",
+  "command.clean": "Flutter Turbo: Flutter Clean",
+  "command.doctor": "Flutter Turbo: Doctor",
+  "command.projects": "Flutter Turbo: Project Workspace",
+  "command.discover": "Flutter Turbo: Discover Projects",
+  "command.release": "Flutter Turbo: Release Center",
+  "command.firebase": "Flutter Turbo: Firebase",
+  "command.supabase": "Flutter Turbo: Supabase",
+  "command.sdk": "Flutter Turbo: SDK Manager",
+  "command.security": "Flutter Turbo: Security Scan",
+  "command.history": "Flutter Turbo: Build History",
+  "command.remote": "Flutter Turbo: Remote Builds",
+  "command.git": "Flutter Turbo: Git & CI/CD",
+  "command.ai": "Flutter Turbo: Local AI Error Assistant"
+}
